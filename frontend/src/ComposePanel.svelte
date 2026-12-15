@@ -10,11 +10,14 @@
   let directoryError = $state('')
   let search = $state('')
   let selected = $state([]) // [{ email, name }]
-  let manualInput = $state('')
-  let recipientSource = $state('members') // members | contacts | excel | manual
+  let quickInput = $state('') // unified input: search members/contacts or type/paste emails
+  let suggestOpen = $state(false)
+  let suggestIndex = $state(0)
+  let browseFilter = $state('all') // all | members | contacts
+  let showBrowse = $state(true)
+  let showExcel = $state(false)
   let contacts = $state([])
   let contactsLoaded = $state(false)
-  let contactSearch = $state('')
   let recipientFilter = $state('')
   let editingRecipient = $state(null) // lower-cased email being edited
   let editRcptName = $state('')
@@ -44,22 +47,52 @@
   let feedback = $state('')
   let pollTimer = null
 
-  let membersWithEmail = $derived(directory.filter(u => u.email && u.email.trim()))
-  let filteredMembers = $derived.by(() => {
-    const kw = search.trim().toLowerCase()
-    if (!kw) return membersWithEmail
-    return membersWithEmail.filter(u =>
-      (u.displayName || '').toLowerCase().includes(kw) ||
-      (u.username || '').toLowerCase().includes(kw) ||
-      (u.email || '').toLowerCase().includes(kw),
-    )
-  })
   let selectedEmails = $derived(new Set(selected.map(r => r.email.toLowerCase())))
   let contactEmails = $derived(new Set(contacts.map(c => c.email.toLowerCase())))
-  let filteredContacts = $derived.by(() => {
-    const kw = contactSearch.trim().toLowerCase()
-    if (!kw) return contacts
-    return contacts.filter(c => c.name.toLowerCase().includes(kw) || c.email.toLowerCase().includes(kw))
+
+  // Members and address-book contacts merged into one pool, de-duplicated by email.
+  let candidates = $derived.by(() => {
+    const map = new Map()
+    for (const u of directory) {
+      const email = (u.email || '').trim()
+      if (!email) continue
+      const key = email.toLowerCase()
+      map.set(key, { key, email, name: u.displayName || u.username || '', username: u.username || '', member: true, contact: false })
+    }
+    for (const c of contacts) {
+      const key = c.email.toLowerCase()
+      const cur = map.get(key)
+      if (cur) map.set(key, { ...cur, contact: true })
+      else map.set(key, { key, email: c.email, name: c.name || '', username: '', member: false, contact: true })
+    }
+    return [...map.values()]
+  })
+  let candidateByEmail = $derived(new Map(candidates.map(c => [c.key, c])))
+  let memberCount = $derived(candidates.filter(c => c.member).length)
+  let contactCount = $derived(candidates.filter(c => c.contact).length)
+
+  function candidateMatches(c, kw) {
+    return c.name.toLowerCase().includes(kw) || c.email.toLowerCase().includes(kw) || c.username.toLowerCase().includes(kw)
+  }
+  function candidateSource(c) {
+    return c.member ? 'members' : 'contacts'
+  }
+
+  let browseList = $derived.by(() => {
+    const kw = search.trim().toLowerCase()
+    return candidates.filter(c =>
+      (browseFilter === 'all' || (browseFilter === 'members' ? c.member : c.contact)) &&
+      (!kw || candidateMatches(c, kw)),
+    )
+  })
+  let browseAllSelected = $derived(browseList.length > 0 && browseList.every(c => selectedEmails.has(c.key)))
+
+  // Autocomplete is driven by the text after the last separator in the quick input.
+  let quickKeyword = $derived((quickInput.split(/[\r\n,;，；]/).pop() || '').trim().toLowerCase())
+  let suggestions = $derived.by(() => {
+    const kw = quickKeyword
+    if (!kw) return []
+    return candidates.filter(c => !selectedEmails.has(c.key) && candidateMatches(c, kw)).slice(0, 8)
   })
   let visibleSelected = $derived.by(() => {
     const kw = recipientFilter.trim().toLowerCase()
@@ -131,58 +164,117 @@
     if (pollTimer) clearInterval(pollTimer)
   })
 
-  function toggleMember(u) {
-    const email = (u.email || '').trim()
-    if (!email) return
-    const key = email.toLowerCase()
-    if (selectedEmails.has(key)) {
-      selected = selected.filter(r => r.email.toLowerCase() !== key)
-    } else {
-      selected = [...selected, { email, name: u.displayName || u.username, source: 'members' }]
-    }
+  function toggleCandidate(c) {
+    if (selectedEmails.has(c.key)) removeRecipient(c.email)
+    else addRecipients([c], candidateSource(c))
   }
 
-  function selectAllFiltered() {
-    const next = [...selected]
-    const seen = new Set(next.map(r => r.email.toLowerCase()))
-    for (const u of filteredMembers) {
-      const email = u.email.trim()
-      if (!seen.has(email.toLowerCase())) {
-        seen.add(email.toLowerCase())
-        next.push({ email, name: u.displayName || u.username, source: 'members' })
-      }
+  function toggleAllBrowse() {
+    if (browseAllSelected) {
+      const drop = new Set(browseList.map(c => c.key))
+      selected = selected.filter(r => !drop.has(r.email.toLowerCase()))
+      return
     }
-    selected = next
+    const bySource = { members: [], contacts: [] }
+    for (const c of browseList) bySource[candidateSource(c)].push(c)
+    const added = addRecipients(bySource.members, 'members') + addRecipients(bySource.contacts, 'contacts')
+    feedback = `已添加 ${added} 位收件人`
   }
 
-  function addManualRecipients() {
-    const tokens = manualInput.split(/[\r\n,;，；]+/).map(s => s.trim()).filter(Boolean)
-    if (!tokens.length) return
-    const next = [...selected]
-    const seen = new Set(next.map(r => r.email.toLowerCase()))
+  // Parses free text: emails, "姓名 <a@b.com>", or an exact member/contact name.
+  function parseRecipientText(text) {
+    const tokens = text.split(/[\r\n,;，；]+/).map(t => t.trim()).filter(Boolean)
+    const found = []
     const bad = []
     for (const token of tokens) {
       let name = ''
       let email = token
       const m = token.match(/^(.+?)\s*<([^<>\s@]+@[^<>\s@]+)>$/)
       if (m) {
-        name = m[1].trim()
+        name = m[1].trim().replace(/^["']|["']$/g, '')
         email = m[2].trim()
       }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        bad.push(token)
+      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        const known = candidateByEmail.get(email.toLowerCase())
+        found.push({ email, name: name || known?.name || '', source: known ? candidateSource(known) : 'manual' })
         continue
       }
-      const key = email.toLowerCase()
-      if (!seen.has(key)) {
-        seen.add(key)
-        next.push({ email, name, source: 'manual' })
+      const kw = token.toLowerCase()
+      const exact = candidates.filter(c => c.name.toLowerCase() === kw || c.username.toLowerCase() === kw)
+      if (exact.length === 1) {
+        found.push({ email: exact[0].email, name: exact[0].name, source: candidateSource(exact[0]) })
+      } else {
+        bad.push(token)
       }
     }
-    selected = next
-    manualInput = bad.join('\n')
-    if (bad.length) error = `以下邮箱格式不正确，未添加：${bad.join('、')}`
-    else error = ''
+    return { found, bad }
+  }
+
+  function addParsed(found) {
+    let added = 0
+    for (const src of ['members', 'contacts', 'manual']) {
+      added += addRecipients(found.filter(f => f.source === src), src)
+    }
+    return added
+  }
+
+  function commitQuickInput() {
+    if (!quickInput.trim()) return true
+    const { found, bad } = parseRecipientText(quickInput)
+    addParsed(found)
+    quickInput = bad.join('; ')
+    suggestOpen = false
+    if (bad.length) {
+      error = `无法识别为邮箱或唯一的成员/联系人姓名，未添加：${bad.join('、')}`
+      return false
+    }
+    error = ''
+    return true
+  }
+
+  function pickSuggestion(c) {
+    addRecipients([c], candidateSource(c))
+    // Drop the keyword being typed, keep anything before the last separator.
+    const idx = Math.max(...[',', ';', '，', '；', '\n'].map(sep => quickInput.lastIndexOf(sep)))
+    quickInput = idx >= 0 ? quickInput.slice(0, idx + 1) : ''
+    suggestIndex = 0
+  }
+
+  function onQuickKeydown(event) {
+    const open = suggestOpen && suggestions.length > 0
+    if (event.key === 'ArrowDown' && open) {
+      event.preventDefault()
+      suggestIndex = (suggestIndex + 1) % suggestions.length
+    } else if (event.key === 'ArrowUp' && open) {
+      event.preventDefault()
+      suggestIndex = (suggestIndex - 1 + suggestions.length) % suggestions.length
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      if (open) pickSuggestion(suggestions[Math.min(suggestIndex, suggestions.length - 1)])
+      else commitQuickInput()
+    } else if (event.key === 'Escape') {
+      suggestOpen = false
+    }
+  }
+
+  function onQuickInput() {
+    suggestOpen = true
+    suggestIndex = 0
+    // Typing a separator after a complete address commits it immediately.
+    if (/[,;，；]\s*$/.test(quickInput)) commitQuickInput()
+  }
+
+  function onQuickPaste(event) {
+    const text = event.clipboardData?.getData('text') || ''
+    if (!/[\r\n,;，；]/.test(text.trim()) && !/@/.test(text)) return
+    event.preventDefault()
+    const { found, bad } = parseRecipientText(text)
+    const added = addParsed(found)
+    feedback = `已从粘贴内容添加 ${added} 位收件人`
+    if (bad.length) {
+      quickInput = bad.join('; ')
+      error = `以下内容无法识别，未添加：${bad.join('、')}`
+    }
   }
 
   function removeRecipient(email) {
@@ -218,17 +310,6 @@
     }
   }
 
-  function toggleContact(c) {
-    const key = c.email.toLowerCase()
-    if (selectedEmails.has(key)) removeRecipient(c.email)
-    else addRecipients([c], 'contacts')
-  }
-
-  function selectAllContacts() {
-    const added = addRecipients(filteredContacts, 'contacts')
-    feedback = `已从通讯录添加 ${added} 位收件人`
-  }
-
   async function saveContacts(list) {
     const res = await api('/api/v1/contacts/batch', { method: 'POST', body: { contacts: list.map(r => ({ name: r.name || '', email: r.email })) } })
     await reloadContacts()
@@ -248,6 +329,7 @@
       }
     }
     feedback = msg
+    showExcel = false
     return true
   }
 
@@ -512,7 +594,7 @@
   async function submitSend(event) {
     event.preventDefault()
     if (busy) return
-    if (manualInput.trim()) addManualRecipients()
+    if (quickInput.trim() && !commitQuickInput()) return
     if (!selected.length) {
       error = '请至少选择或添加一位收件人'
       return
@@ -658,61 +740,95 @@
           </div>
         {/if}
 
-        <div class="tabs-bar recipient-tabs" role="tablist" aria-label="添加收件人方式">
-          <button type="button" role="tab" aria-selected={recipientSource === 'members'} class={'tab-btn ' + (recipientSource === 'members' ? 'active' : '')} onclick={() => recipientSource = 'members'}>PhotolibIdp 成员</button>
-          <button type="button" role="tab" aria-selected={recipientSource === 'contacts'} class={'tab-btn ' + (recipientSource === 'contacts' ? 'active' : '')} onclick={() => recipientSource = 'contacts'}>我的通讯录{contacts.length ? `（${contacts.length}）` : ''}</button>
-          <button type="button" role="tab" aria-selected={recipientSource === 'excel'} class={'tab-btn ' + (recipientSource === 'excel' ? 'active' : '')} onclick={() => recipientSource = 'excel'}>Excel 导入</button>
-          <button type="button" role="tab" aria-selected={recipientSource === 'manual'} class={'tab-btn ' + (recipientSource === 'manual' ? 'active' : '')} onclick={() => recipientSource = 'manual'}>手动输入</button>
-        </div>
-
-        <div class="form-stack recipient-source" style="gap:8px">
-          {#if recipientSource === 'members'}
-            <div class="toolbar">
-              <input class="toolbar-input" style="flex:1" placeholder="搜索 PhotolibIdp 成员姓名、账号或邮箱…" bind:value={search} />
-              <button type="button" class="button compact" onclick={selectAllFiltered} disabled={!filteredMembers.length}>全选当前结果</button>
+        <div class="recipient-adders">
+          <div class="rcpt-quick">
+            <div class="rcpt-input-wrap">
+              <input
+                class="toolbar-input"
+                style="width:100%"
+                bind:value={quickInput}
+                oninput={onQuickInput}
+                onkeydown={onQuickKeydown}
+                onpaste={onQuickPaste}
+                onfocus={() => suggestOpen = true}
+                onblur={() => setTimeout(() => suggestOpen = false, 150)}
+                placeholder="搜索成员/通讯录，或输入、粘贴邮箱后回车"
+                aria-label="添加收件人"
+                role="combobox"
+                aria-expanded={suggestOpen && suggestions.length > 0}
+                aria-controls="rcpt-suggest"
+                autocomplete="off"
+              />
+              {#if suggestOpen && suggestions.length}
+                <div class="suggest-list" id="rcpt-suggest" role="listbox">
+                  {#each suggestions as c, i (c.key)}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={i === suggestIndex}
+                      class={'suggest-item ' + (i === suggestIndex ? 'active' : '')}
+                      onmousedown={(e) => { e.preventDefault(); pickSuggestion(c) }}
+                    >
+                      <strong>{c.name || c.email}</strong>
+                      <span class="muted">{c.username ? `@${c.username} · ` : ''}{c.email}</span>
+                      {#if c.member}<span class="status info">成员</span>{/if}
+                      {#if c.contact}<span class="status">通讯录</span>{/if}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
             </div>
-            {#if directoryError}
-              <p class="form-hint">成员目录暂不可用（{directoryError}），可改用通讯录、Excel 导入或手动输入。</p>
-            {:else}
+            <button type="button" class="button" disabled={!quickInput.trim()} onclick={commitQuickInput}>添加</button>
+            <button type="button" class={'button' + (showExcel ? ' primary' : '')} onclick={() => showExcel = !showExcel}>导入 Excel</button>
+            <button type="button" class="button" onclick={() => showBrowse = !showBrowse}>{showBrowse ? '收起列表' : '浏览列表'}</button>
+          </div>
+          <p class="form-hint">以下方式可以混合使用，结果合并到上方列表并自动去重：在输入框搜索成员/通讯录或输入邮箱（逗号、分号分隔，支持「姓名 &lt;邮箱&gt;」和批量粘贴）、在列表中勾选、导入 Excel。</p>
+
+          <div class="recipient-excel" hidden={!showExcel}>
+            <div class="toolbar" style="justify-content:space-between">
+              <strong style="font-size:.85rem">从 Excel / CSV 导入</strong>
+              <button type="button" class="button compact" onclick={() => showExcel = false}>收起</button>
+            </div>
+            <ExcelImportBox confirmLabel="添加为收件人" showSaveOption onConfirm={handleExcelImport} {onExpired} />
+          </div>
+
+          {#if showBrowse}
+            <div class="recipient-browse">
+              <div class="toolbar">
+                <div class="segmented" role="group" aria-label="列表来源">
+                  <button type="button" class:active={browseFilter === 'all'} onclick={() => browseFilter = 'all'}>全部 {candidates.length}</button>
+                  <button type="button" class:active={browseFilter === 'members'} onclick={() => browseFilter = 'members'}>PhotolibIdp 成员 {memberCount}</button>
+                  <button type="button" class:active={browseFilter === 'contacts'} onclick={() => browseFilter = 'contacts'}>我的通讯录 {contactCount}</button>
+                </div>
+                <input class="toolbar-input" style="flex:1 1 140px;min-width:0" placeholder="筛选姓名、账号或邮箱…" bind:value={search} aria-label="筛选列表" />
+                <button type="button" class="button compact" disabled={!browseList.length} onclick={toggleAllBrowse}>
+                  {browseAllSelected ? '取消全选' : '全选当前结果'}
+                </button>
+              </div>
+              {#if directoryError}
+                <p class="form-hint">PhotolibIdp 成员目录暂不可用（{directoryError}），仍可使用通讯录、Excel 导入或直接输入邮箱。</p>
+              {/if}
+              {#if !contactsLoaded}
+                <p class="form-hint">通讯录加载失败，<button type="button" class="link-button" onclick={reloadContacts}>点击重试</button></p>
+              {/if}
               <div class="directory-box">
-                {#if !filteredMembers.length}
-                  <span class="form-hint">未找到带邮箱的匹配成员</span>
+                {#if !browseList.length}
+                  <span class="form-hint">
+                    {browseFilter === 'contacts' && !contactCount ? '通讯录为空：可在「我的通讯录」页面添加，或在已选收件人中点「存入通讯录」。' : '没有匹配的成员或联系人'}
+                  </span>
                 {/if}
-                {#each filteredMembers as u (u.id)}
+                {#each browseList as c (c.key)}
                   <label class="checkbox-inline" style="font-size:.86rem">
-                    <input type="checkbox" checked={selectedEmails.has(u.email.trim().toLowerCase())} onchange={() => toggleMember(u)} />
-                    <span><strong>{u.displayName}</strong> <span class="muted">(@{u.username}) · {u.email}</span></span>
+                    <input type="checkbox" checked={selectedEmails.has(c.key)} onchange={() => toggleCandidate(c)} />
+                    <span>
+                      <strong>{c.name || '（未填姓名）'}</strong>
+                      <span class="muted">{c.username ? `(@${c.username}) · ` : '· '}{c.email}</span>
+                      {#if c.member}<span class="status info">成员</span>{/if}
+                      {#if c.contact}<span class="status">通讯录</span>{/if}
+                    </span>
                   </label>
                 {/each}
               </div>
-            {/if}
-          {:else if recipientSource === 'contacts'}
-            <div class="toolbar">
-              <input class="toolbar-input" style="flex:1" placeholder="搜索通讯录姓名或邮箱…" bind:value={contactSearch} />
-              <button type="button" class="button compact" onclick={selectAllContacts} disabled={!filteredContacts.length}>全选当前结果</button>
-              <button type="button" class="button compact" onclick={reloadContacts}>刷新</button>
-            </div>
-            <div class="directory-box">
-              {#if !contactsLoaded}
-                <span class="form-hint">通讯录加载失败，请点击刷新重试</span>
-              {:else if !contacts.length}
-                <span class="form-hint">通讯录为空。可在左侧「我的通讯录」页面添加，或在已选收件人中点「存入通讯录」。</span>
-              {:else if !filteredContacts.length}
-                <span class="form-hint">没有匹配的联系人</span>
-              {/if}
-              {#each filteredContacts as c (c.id)}
-                <label class="checkbox-inline" style="font-size:.86rem">
-                  <input type="checkbox" checked={selectedEmails.has(c.email.toLowerCase())} onchange={() => toggleContact(c)} />
-                  <span><strong>{c.name || '（未填姓名）'}</strong> <span class="muted">· {c.email}</span></span>
-                </label>
-              {/each}
-            </div>
-          {:else if recipientSource === 'excel'}
-            <ExcelImportBox confirmLabel="添加为收件人" showSaveOption onConfirm={handleExcelImport} {onExpired} />
-          {:else}
-            <div class="toolbar" style="align-items:stretch">
-              <textarea rows="3" style="flex:1" bind:value={manualInput} placeholder="手动添加外部邮箱（支持逗号、分号或换行分隔，也支持「姓名 <a@b.com>」）"></textarea>
-              <button type="button" class="button" onclick={addManualRecipients}>添加邮箱</button>
             </div>
           {/if}
         </div>
