@@ -36,7 +36,7 @@ PhotolibMail 启动时自动执行 `CREATE TABLE IF NOT EXISTS`，全部表统�
 
 ---
 
-## 生产部署（systemd + 同机 Nginx）
+## 生产部署（systemd + 同机 Caddy）
 
 ```sh
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin photolib-mail
