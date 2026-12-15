@@ -50,6 +50,7 @@ type config struct {
 	connectTimeout time.Duration
 	readTimeout    time.Duration
 	envFallback    *envSmtpFallback
+	oss            ossConfig
 }
 
 func loadConfig(path string) (config, error) {
@@ -182,6 +183,58 @@ func parseConfig(values map[string]string) (config, error) {
 		}
 	}
 
+	var ossCfg ossConfig
+	if bucket := strings.TrimSpace(values["OSS_BUCKET"]); bucket != "" {
+		epRaw := strings.TrimSpace(values["OSS_ENDPOINT"])
+		if epRaw == "" {
+			epRaw = strings.TrimSpace(values["OSS_PRODUCTION_ENDPOINT"])
+		}
+		ep, err := parseOSSOrigin(epRaw)
+		if err != nil {
+			return config{}, fmt.Errorf("OSS_ENDPOINT 配置无效：%w", err)
+		}
+		pubEp, err := parseOSSOrigin(values["OSS_PUBLIC_ENDPOINT"])
+		if err != nil {
+			return config{}, fmt.Errorf("OSS_PUBLIC_ENDPOINT 配置无效：%w", err)
+		}
+		cdnDomain, err := parseOSSOrigin(values["OSS_CDN_DOMAIN"])
+		if err != nil {
+			return config{}, fmt.Errorf("OSS_CDN_DOMAIN 配置无效：%w", err)
+		}
+		cdnTTL := 1800 * time.Second
+		if raw := strings.TrimSpace(values["OSS_CDN_AUTH_TTL"]); raw != "" {
+			if secs, secErr := strconv.Atoi(raw); secErr == nil && secs > 0 {
+				cdnTTL = time.Duration(secs) * time.Second
+			} else if d, durErr := time.ParseDuration(raw); durErr == nil && d >= time.Second {
+				cdnTTL = d
+			} else {
+				return config{}, errors.New("OSS_CDN_AUTH_TTL 必须是正秒数或时间间隔（例如 1800s）")
+			}
+		}
+		maxFileMB := defaultMaxAttachmentMB
+		if raw := strings.TrimSpace(values["OSS_MAX_FILE_SIZE_MB"]); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < minAttachmentMB || n > maxAttachmentMB {
+				return config{}, fmt.Errorf("OSS_MAX_FILE_SIZE_MB 必须在 %d～%d 之间", minAttachmentMB, maxAttachmentMB)
+			}
+			maxFileMB = n
+		}
+		ossCfg = ossConfig{
+			Bucket:           bucket,
+			Region:           strings.TrimSpace(values["OSS_REGION"]),
+			Endpoint:         ep,
+			PublicEndpoint:   pubEp,
+			AccessKeyID:      trimQuotes(values["OSS_ACCESS_KEY_ID"]),
+			AccessKeySecret:  trimQuotes(values["OSS_ACCESS_KEY_SECRET"]),
+			ECSRAMRole:       strings.TrimSpace(values["OSS_ECS_RAM_ROLE"]),
+			CDNDomain:        cdnDomain,
+			CDNAuthKey:       trimQuotes(values["OSS_CDN_AUTH_KEY"]),
+			CDNAuthTTL:       cdnTTL,
+			AttachmentPrefix: strings.TrimSpace(values["OSS_ATTACHMENT_PREFIX"]),
+			DefaultMaxFileMB: maxFileMB,
+		}
+	}
+
 	return config{
 		listenAddr:     listen,
 		publicOrigin:   publicOrigin,
@@ -198,6 +251,7 @@ func parseConfig(values map[string]string) (config, error) {
 		connectTimeout: connectTimeout,
 		readTimeout:    readTimeout,
 		envFallback:    fallback,
+		oss:            ossCfg,
 	}, nil
 }
 

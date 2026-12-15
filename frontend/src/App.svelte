@@ -6,6 +6,7 @@
   import ProvidersPanel from './ProvidersPanel.svelte'
   import ClientsPanel from './ClientsPanel.svelte'
   import MessagesPanel from './MessagesPanel.svelte'
+  import AttachmentSettingsPanel from './AttachmentSettingsPanel.svelte'
 
   let session = $state(null)
   let loading = $state(true)
@@ -31,6 +32,7 @@
           messages: caps.compose || caps.admin,
           templates: caps.templates,
           providers: caps.admin,
+          attachments: caps.admin,
           clients: caps.admin,
         }
         if (!allowed[activeTab]) {
@@ -123,6 +125,7 @@
         {/if}
         {#if session.capabilities.admin}
           <button class:active={activeTab === 'providers'} onclick={() => activeTab = 'providers'}>发信服务商</button>
+          <button class:active={activeTab === 'attachments'} onclick={() => activeTab = 'attachments'}>附件与有效期</button>
           <button class:active={activeTab === 'clients'} onclick={() => activeTab = 'clients'}>接入应用</button>
         {/if}
       </nav>
@@ -139,6 +142,11 @@
           <span class={'status ' + (session.configured ? 'ok' : 'warn')}>
             {session.configured ? `已配置 ${session.providerCount} 个发信通道（首选 ${session.fromAddress}）` : '未配置发信服务商'}
           </span>
+          {#if session.ossEnabled}
+            <span class="status info">
+              OSS 附件已启用 · 有效期 {session.attachmentTtlLabel || '1 天'}
+            </span>
+          {/if}
         </div>
         <div class="account">
           <span>
@@ -165,6 +173,8 @@
           <TemplatesPanel {session} onExpired={handleExpired} />
         {:else if activeTab === 'providers' && session.capabilities.admin}
           <ProvidersPanel {session} onChanged={loadSession} onExpired={handleExpired} />
+        {:else if activeTab === 'attachments' && session.capabilities.admin}
+          <AttachmentSettingsPanel onChanged={loadSession} onExpired={handleExpired} />
         {:else if activeTab === 'clients' && session.capabilities.admin}
           <ClientsPanel onExpired={handleExpired} />
         {/if}

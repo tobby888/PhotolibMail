@@ -141,6 +141,28 @@ type messagePage struct {
 	PageSize int                 `json:"pageSize"`
 }
 
+type attachmentSettingRecord struct {
+	TTLMinutes    int        `json:"ttlMinutes"`
+	MaxFileMB     int        `json:"maxFileMb"`
+	UpdatedBy     string     `json:"updatedBy,omitempty"`
+	UpdatedByName string     `json:"updatedByName,omitempty"`
+	UpdatedAt     *time.Time `json:"updatedAt,omitempty"`
+}
+
+type attachmentRecord struct {
+	ID               int64     `json:"id"`
+	ObjectKey        string    `json:"objectKey"`
+	FileName         string    `json:"fileName"`
+	ContentType      string    `json:"contentType"`
+	SizeBytes        int64     `json:"sizeBytes"`
+	SHA256           string    `json:"sha256"`
+	UploaderUserID   string    `json:"uploaderUserId"`
+	UploaderUserName string    `json:"uploaderUserName"`
+	TTLMinutes       int       `json:"ttlMinutes"`
+	ExpiresAt        time.Time `json:"expiresAt"`
+	CreatedAt        time.Time `json:"createdAt"`
+}
+
 type mailStore interface {
 	Ping(ctx context.Context) error
 	Close() error
@@ -189,6 +211,16 @@ type mailStore interface {
 	RequeueMessage(ctx context.Context, id int64) (mailMessageRecord, error)
 	RequeueFailedBatchMessages(ctx context.Context, batchID int64) (int, error)
 	RecoverInterruptedMessages(ctx context.Context, reason string) (int64, error)
+
+	// Attachment Settings & Records
+	GetAttachmentSetting(ctx context.Context) (attachmentSettingRecord, bool, error)
+	SaveAttachmentSetting(ctx context.Context, ttlMinutes, maxFileMB int, userID, userName string) (attachmentSettingRecord, error)
+	CreateAttachment(ctx context.Context, rec attachmentRecord) (attachmentRecord, error)
+	GetAttachment(ctx context.Context, id int64) (attachmentRecord, error)
+	GetAttachmentsByIDs(ctx context.Context, ids []int64) ([]attachmentRecord, error)
+	ListAttachments(ctx context.Context, uploaderUserID string, limit int) ([]attachmentRecord, error)
+	UpdateAttachmentExpiry(ctx context.Context, id int64, ttlMinutes int, expiresAt time.Time) (attachmentRecord, error)
+	DeleteAttachment(ctx context.Context, id int64) error
 }
 
 var mysqlSchemaDDL = []string{
@@ -295,6 +327,34 @@ var mysqlSchemaDDL = []string{
 		KEY idx_pmail_msg_batch (batch_id, id),
 		KEY idx_pmail_msg_sender (sender_user_id, id),
 		KEY idx_pmail_msg_created (created_at)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+	`CREATE TABLE IF NOT EXISTS pmail_setting (
+		id TINYINT NOT NULL,
+		attachment_ttl_minutes INT NOT NULL DEFAULT 1440,
+		max_attachment_mb INT NOT NULL DEFAULT 50,
+		updated_by VARCHAR(64) NULL,
+		updated_by_name VARCHAR(100) NULL,
+		updated_at DATETIME NOT NULL,
+		PRIMARY KEY (id)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+	`CREATE TABLE IF NOT EXISTS pmail_attachment (
+		id BIGINT NOT NULL AUTO_INCREMENT,
+		object_key VARCHAR(512) NOT NULL,
+		file_name VARCHAR(255) NOT NULL,
+		content_type VARCHAR(128) NOT NULL,
+		size_bytes BIGINT NOT NULL,
+		sha256 CHAR(64) NOT NULL,
+		uploader_user_id VARCHAR(64) NOT NULL,
+		uploader_user_name VARCHAR(100) NOT NULL,
+		ttl_minutes INT NOT NULL,
+		expires_at DATETIME NOT NULL,
+		created_at DATETIME NOT NULL,
+		PRIMARY KEY (id),
+		UNIQUE KEY uk_pmail_att_key (object_key),
+		KEY idx_pmail_att_uploader (uploader_user_id, id),
+		KEY idx_pmail_att_created (created_at)
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 }
 
@@ -1186,34 +1246,193 @@ func (s *mysqlStore) RecoverInterruptedMessages(ctx context.Context, reason stri
 	return n, nil
 }
 
+func (s *mysqlStore) GetAttachmentSetting(ctx context.Context) (attachmentSettingRecord, bool, error) {
+	var rec attachmentSettingRecord
+	var uid, uname sql.NullString
+	var updatedAt sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT attachment_ttl_minutes, max_attachment_mb, updated_by, updated_by_name, updated_at FROM pmail_setting WHERE id=1`).
+		Scan(&rec.TTLMinutes, &rec.MaxFileMB, &uid, &uname, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return attachmentSettingRecord{}, false, nil
+	}
+	if err != nil {
+		return attachmentSettingRecord{}, false, err
+	}
+	rec.UpdatedBy = uid.String
+	rec.UpdatedByName = uname.String
+	rec.UpdatedAt = toTimePtr(updatedAt)
+	return rec, true, nil
+}
+
+func (s *mysqlStore) SaveAttachmentSetting(ctx context.Context, ttlMinutes, maxFileMB int, userID, userName string) (attachmentSettingRecord, error) {
+	now := time.Now()
+	_, err := s.db.ExecContext(ctx, `INSERT INTO pmail_setting (id, attachment_ttl_minutes, max_attachment_mb, updated_by, updated_by_name, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE attachment_ttl_minutes=VALUES(attachment_ttl_minutes), max_attachment_mb=VALUES(max_attachment_mb),
+		updated_by=VALUES(updated_by), updated_by_name=VALUES(updated_by_name), updated_at=VALUES(updated_at)`,
+		ttlMinutes, maxFileMB, nullableStr(userID), nullableStr(userName), now)
+	if err != nil {
+		return attachmentSettingRecord{}, err
+	}
+	rec, _, err := s.GetAttachmentSetting(ctx)
+	return rec, err
+}
+
+const attachmentSelectCols = `id, object_key, file_name, content_type, size_bytes, sha256, uploader_user_id, uploader_user_name, ttl_minutes, expires_at, created_at`
+
+func scanAttachment(scanner interface{ Scan(...any) error }) (attachmentRecord, error) {
+	var a attachmentRecord
+	err := scanner.Scan(&a.ID, &a.ObjectKey, &a.FileName, &a.ContentType, &a.SizeBytes, &a.SHA256,
+		&a.UploaderUserID, &a.UploaderUserName, &a.TTLMinutes, &a.ExpiresAt, &a.CreatedAt)
+	return a, err
+}
+
+func (s *mysqlStore) CreateAttachment(ctx context.Context, rec attachmentRecord) (attachmentRecord, error) {
+	now := time.Now()
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = now
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO pmail_attachment
+		(object_key, file_name, content_type, size_bytes, sha256, uploader_user_id, uploader_user_name, ttl_minutes, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ObjectKey, rec.FileName, rec.ContentType, rec.SizeBytes, rec.SHA256,
+		rec.UploaderUserID, rec.UploaderUserName, rec.TTLMinutes, rec.ExpiresAt, rec.CreatedAt)
+	if err != nil {
+		return attachmentRecord{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return attachmentRecord{}, err
+	}
+	return s.GetAttachment(ctx, id)
+}
+
+func (s *mysqlStore) GetAttachment(ctx context.Context, id int64) (attachmentRecord, error) {
+	a, err := scanAttachment(s.db.QueryRowContext(ctx, `SELECT `+attachmentSelectCols+` FROM pmail_attachment WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return attachmentRecord{}, errNotFound
+	}
+	return a, err
+}
+
+func (s *mysqlStore) GetAttachmentsByIDs(ctx context.Context, ids []int64) ([]attachmentRecord, error) {
+	if len(ids) == 0 {
+		return []attachmentRecord{}, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+attachmentSelectCols+` FROM pmail_attachment WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byID := make(map[int64]attachmentRecord, len(ids))
+	for rows.Next() {
+		a, err := scanAttachment(rows)
+		if err != nil {
+			return nil, err
+		}
+		byID[a.ID] = a
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]attachmentRecord, 0, len(ids))
+	for _, id := range ids {
+		if a, ok := byID[id]; ok {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (s *mysqlStore) ListAttachments(ctx context.Context, uploaderUserID string, limit int) ([]attachmentRecord, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+	var rows *sql.Rows
+	var err error
+	if uploaderUserID != "" {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+attachmentSelectCols+` FROM pmail_attachment WHERE uploader_user_id=? ORDER BY id DESC LIMIT ?`, uploaderUserID, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+attachmentSelectCols+` FROM pmail_attachment ORDER BY id DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]attachmentRecord, 0)
+	for rows.Next() {
+		a, err := scanAttachment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *mysqlStore) UpdateAttachmentExpiry(ctx context.Context, id int64, ttlMinutes int, expiresAt time.Time) (attachmentRecord, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE pmail_attachment SET ttl_minutes=?, expires_at=? WHERE id=?`, ttlMinutes, expiresAt, id)
+	if err != nil {
+		return attachmentRecord{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, gerr := s.GetAttachment(ctx, id); errors.Is(gerr, errNotFound) {
+			return attachmentRecord{}, errNotFound
+		}
+	}
+	return s.GetAttachment(ctx, id)
+}
+
+func (s *mysqlStore) DeleteAttachment(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM pmail_attachment WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errNotFound
+	}
+	return nil
+}
+
 // =========================================================================
 // In-memory store implementation for hermetic Go unit & integration tests
 // =========================================================================
 
 type memoryStore struct {
-	mu           sync.Mutex
-	nextProvID   int64
-	nextClientID int64
-	nextBatchID  int64
-	nextMsgID    int64
-	providers    map[int64]mailProviderRecord
-	templates    map[string]storedTemplate
-	clients      map[int64]apiClientRecord
-	batches      map[int64]composeBatchRecord
-	messages     map[int64]mailMessageRecord
+	mu                sync.Mutex
+	nextProvID        int64
+	nextClientID      int64
+	nextBatchID       int64
+	nextMsgID         int64
+	nextAttachmentID  int64
+	providers         map[int64]mailProviderRecord
+	templates         map[string]storedTemplate
+	clients           map[int64]apiClientRecord
+	batches           map[int64]composeBatchRecord
+	messages          map[int64]mailMessageRecord
+	attachments       map[int64]attachmentRecord
+	attachmentSetting *attachmentSettingRecord
 }
 
 func newMemoryStore() *memoryStore {
 	return &memoryStore{
-		nextProvID:   1,
-		nextClientID: 1,
-		nextBatchID:  1,
-		nextMsgID:    1,
-		providers:    make(map[int64]mailProviderRecord),
-		templates:    make(map[string]storedTemplate),
-		clients:      make(map[int64]apiClientRecord),
-		batches:      make(map[int64]composeBatchRecord),
-		messages:     make(map[int64]mailMessageRecord),
+		nextProvID:       1,
+		nextClientID:     1,
+		nextBatchID:      1,
+		nextMsgID:        1,
+		nextAttachmentID: 1,
+		providers:        make(map[int64]mailProviderRecord),
+		templates:        make(map[string]storedTemplate),
+		clients:          make(map[int64]apiClientRecord),
+		batches:          make(map[int64]composeBatchRecord),
+		messages:         make(map[int64]mailMessageRecord),
+		attachments:      make(map[int64]attachmentRecord),
 	}
 }
 
@@ -1881,4 +2100,110 @@ func (m *memoryStore) RecoverInterruptedMessages(ctx context.Context, reason str
 		_, _ = m.RefreshBatchProgress(ctx, bid)
 	}
 	return count, nil
+}
+
+func (m *memoryStore) GetAttachmentSetting(context.Context) (attachmentSettingRecord, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.attachmentSetting == nil {
+		return attachmentSettingRecord{}, false, nil
+	}
+	return *m.attachmentSetting, true, nil
+}
+
+func (m *memoryStore) SaveAttachmentSetting(_ context.Context, ttlMinutes, maxFileMB int, userID, userName string) (attachmentSettingRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	rec := attachmentSettingRecord{
+		TTLMinutes:    ttlMinutes,
+		MaxFileMB:     maxFileMB,
+		UpdatedBy:     userID,
+		UpdatedByName: userName,
+		UpdatedAt:     &now,
+	}
+	m.attachmentSetting = &rec
+	return rec, nil
+}
+
+func (m *memoryStore) CreateAttachment(_ context.Context, rec attachmentRecord) (attachmentRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec.ID = m.nextAttachmentID
+	m.nextAttachmentID++
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now()
+	}
+	m.attachments[rec.ID] = rec
+	return rec, nil
+}
+
+func (m *memoryStore) GetAttachment(_ context.Context, id int64) (attachmentRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.attachments[id]
+	if !ok {
+		return attachmentRecord{}, errNotFound
+	}
+	return rec, nil
+}
+
+func (m *memoryStore) GetAttachmentsByIDs(_ context.Context, ids []int64) ([]attachmentRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]attachmentRecord, 0, len(ids))
+	for _, id := range ids {
+		if rec, ok := m.attachments[id]; ok {
+			out = append(out, rec)
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryStore) ListAttachments(_ context.Context, uploaderUserID string, limit int) ([]attachmentRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+	out := make([]attachmentRecord, 0, len(m.attachments))
+	for _, rec := range m.attachments {
+		if uploaderUserID != "" && rec.UploaderUserID != uploaderUserID {
+			continue
+		}
+		out = append(out, rec)
+	}
+	slices.SortFunc(out, func(a, b attachmentRecord) int {
+		if a.ID > b.ID {
+			return -1
+		}
+		return 1
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *memoryStore) UpdateAttachmentExpiry(_ context.Context, id int64, ttlMinutes int, expiresAt time.Time) (attachmentRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.attachments[id]
+	if !ok {
+		return attachmentRecord{}, errNotFound
+	}
+	rec.TTLMinutes = ttlMinutes
+	rec.ExpiresAt = expiresAt
+	m.attachments[id] = rec
+	return rec, nil
+}
+
+func (m *memoryStore) DeleteAttachment(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.attachments[id]; !ok {
+		return errNotFound
+	}
+	delete(m.attachments, id)
+	return nil
 }

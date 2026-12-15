@@ -2,13 +2,19 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"mime"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,10 +22,11 @@ import (
 )
 
 const (
-	maxComposeRecipients = 500
-	maxCCAddresses       = 20
-	maxClientBodyBytes   = 8 << 20 // 8 MiB (accommodates large settlement/statistics HTML + inline images)
-	maxInlineImageBytes  = 4 << 20
+	maxComposeRecipients     = 500
+	maxCCAddresses           = 20
+	maxClientBodyBytes       = 8 << 20 // 8 MiB (accommodates large settlement/statistics HTML + inline images)
+	maxInlineImageBytes      = 4 << 20
+	maxAttachmentsPerCompose = 20
 )
 
 var (
@@ -30,6 +37,7 @@ var (
 type mailService struct {
 	cfg        config
 	store      mailStore
+	storage    objectStorage
 	cipher     *secretCipher
 	branding   *brandCache
 	dispatcher *mailDispatcher
@@ -608,6 +616,7 @@ func (s *mailService) handleConsoleSession(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
+	setting, _ := s.effectiveAttachmentSetting(r.Context())
 	writeOK(w, map[string]any{
 		"authenticated": true,
 		"user":          user,
@@ -616,13 +625,16 @@ func (s *mailService) handleConsoleSession(w http.ResponseWriter, r *http.Reques
 			"templates": user.hasPermission(permTemplates),
 			"admin":     user.hasPermission(permAdmin),
 		},
-		"brandTitle":    brand.Title,
-		"brandSlogan":   brand.Slogan,
-		"idpUrl":        s.cfg.idpOrigin,
-		"photoLibUrl":   s.cfg.photoLibOrigin,
-		"configured":    providerCount > 0,
-		"fromAddress":   fromAddr,
-		"providerCount": providerCount,
+		"brandTitle":         brand.Title,
+		"brandSlogan":        brand.Slogan,
+		"idpUrl":             s.cfg.idpOrigin,
+		"photoLibUrl":        s.cfg.photoLibOrigin,
+		"configured":         providerCount > 0,
+		"fromAddress":        fromAddr,
+		"providerCount":      providerCount,
+		"ossEnabled":         setting.OSSEnabled,
+		"cdnEnabled":         setting.CDNEnabled,
+		"attachmentTtlLabel": setting.TTLLabel,
 	})
 }
 
@@ -646,11 +658,12 @@ type composeRecipient struct {
 
 func (s *mailService) handleComposePreview(w http.ResponseWriter, r *http.Request, user sessionUser) {
 	var req struct {
-		Subject       string `json:"subject"`
-		Body          string `json:"body"`
-		Format        string `json:"format"` // "text" or "html"
-		WrapLayout    *bool  `json:"wrapLayout"`
-		RecipientName string `json:"recipientName"`
+		Subject       string  `json:"subject"`
+		Body          string  `json:"body"`
+		Format        string  `json:"format"` // "text" or "html"
+		WrapLayout    *bool   `json:"wrapLayout"`
+		RecipientName string  `json:"recipientName"`
+		AttachmentIDs []int64 `json:"attachmentIds"`
 	}
 	if err := readJSONLimited(w, r, &req, 2<<20); err != nil {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "请求内容无法解析")
@@ -661,6 +674,14 @@ func (s *mailService) handleComposePreview(w http.ResponseWriter, r *http.Reques
 		subject = "自定义消息预览"
 	}
 	bodyHTML := prepareCustomBodyHTML(req.Body, req.Format)
+	if len(req.AttachmentIDs) > 0 {
+		signedLinks, status, code, msg := s.resolveComposeAttachments(r.Context(), user, req.AttachmentIDs, false)
+		if status != 0 {
+			writeError(w, status, code, msg)
+			return
+		}
+		bodyHTML += renderAttachmentsCardHTML(signedLinks)
+	}
 	wrap := req.WrapLayout == nil || *req.WrapLayout
 	rcptName := strings.TrimSpace(req.RecipientName)
 	if rcptName == "" {
@@ -683,11 +704,12 @@ func (s *mailService) handleComposeSend(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var req struct {
-		Subject    string             `json:"subject"`
-		Body       string             `json:"body"`
-		Format     string             `json:"format"` // "text" or "html"
-		WrapLayout *bool              `json:"wrapLayout"`
-		Recipients []composeRecipient `json:"recipients"`
+		Subject       string             `json:"subject"`
+		Body          string             `json:"body"`
+		Format        string             `json:"format"` // "text" or "html"
+		WrapLayout    *bool              `json:"wrapLayout"`
+		Recipients    []composeRecipient `json:"recipients"`
+		AttachmentIDs []int64            `json:"attachmentIds"`
 	}
 	if err := readJSONLimited(w, r, &req, 2<<20); err != nil {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "请求内容无法解析")
@@ -703,9 +725,17 @@ func (s *mailService) handleComposeSend(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	bodyHTML := prepareCustomBodyHTML(req.Body, req.Format)
-	if strings.TrimSpace(bodyHTML) == "" {
-		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "请填写邮件正文内容")
+	if strings.TrimSpace(bodyHTML) == "" && len(req.AttachmentIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "请填写邮件正文内容或上传附件")
 		return
+	}
+	if len(req.AttachmentIDs) > 0 {
+		signedLinks, status, code, msg := s.resolveComposeAttachments(r.Context(), user, req.AttachmentIDs, true)
+		if status != 0 {
+			writeError(w, status, code, msg)
+			return
+		}
+		bodyHTML += renderAttachmentsCardHTML(signedLinks)
 	}
 	if len(bodyHTML) > maxTemplateHTML {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "邮件正文过长")
@@ -1766,4 +1796,507 @@ func readJSONLimited(w http.ResponseWriter, r *http.Request, dst any, maxBytes i
 	body := http.MaxBytesReader(w, r.Body, maxBytes)
 	defer body.Close()
 	return json.NewDecoder(body).Decode(dst)
+}
+
+// =========================================================================
+// Console: OSS Attachments & Admin Link TTL Settings
+// =========================================================================
+
+type attachmentSettingView struct {
+	OSSEnabled       bool       `json:"ossEnabled"`
+	CDNEnabled       bool       `json:"cdnEnabled"`
+	CDNDomain        string     `json:"cdnDomain,omitempty"`
+	TTLMinutes       int        `json:"ttlMinutes"`
+	TTLLabel         string     `json:"ttlLabel"`
+	MinTTLMinutes    int        `json:"minTtlMinutes"`
+	MaxTTLMinutes    int        `json:"maxTtlMinutes"`
+	MaxFileMB        int        `json:"maxFileMb"`
+	MinFileMB        int        `json:"minFileMb"`
+	MaxAllowedFileMB int        `json:"maxAllowedFileMb"`
+	UpdatedByName    string     `json:"updatedByName,omitempty"`
+	UpdatedAt        *time.Time `json:"updatedAt,omitempty"`
+}
+
+type attachmentItemView struct {
+	attachmentRecord
+	TTLLabel  string `json:"ttlLabel"`
+	SizeLabel string `json:"sizeLabel"`
+	Expired   bool   `json:"expired"`
+	IsImage   bool   `json:"isImage"`
+}
+
+func toAttachmentItemView(rec attachmentRecord, now time.Time) attachmentItemView {
+	return attachmentItemView{
+		attachmentRecord: rec,
+		TTLLabel:         formatAttachmentTTL(rec.TTLMinutes),
+		SizeLabel:        formatFileSize(rec.SizeBytes),
+		Expired:          !rec.ExpiresAt.IsZero() && !now.Before(rec.ExpiresAt),
+		IsImage:          isSafeInlineImageType(rec.ContentType),
+	}
+}
+
+func isSafeInlineImageType(contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	switch ct {
+	case "image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *mailService) effectiveAttachmentSetting(ctx context.Context) (attachmentSettingView, error) {
+	maxTTL := s.storage.MaxTTLMinutes()
+	ttlMinutes := defaultAttachmentTTLMinutes
+	maxFileMB := s.cfg.oss.DefaultMaxFileMB
+	if maxFileMB < minAttachmentMB || maxFileMB > maxAttachmentMB {
+		maxFileMB = defaultMaxAttachmentMB
+	}
+	var updatedByName string
+	var updatedAt *time.Time
+	rec, found, err := s.store.GetAttachmentSetting(ctx)
+	if err != nil {
+		return attachmentSettingView{}, err
+	}
+	if found {
+		if rec.TTLMinutes >= minAttachmentTTLMinutes {
+			ttlMinutes = rec.TTLMinutes
+		}
+		if rec.MaxFileMB >= minAttachmentMB && rec.MaxFileMB <= maxAttachmentMB {
+			maxFileMB = rec.MaxFileMB
+		}
+		updatedByName = rec.UpdatedByName
+		updatedAt = rec.UpdatedAt
+	}
+	if ttlMinutes > maxTTL {
+		ttlMinutes = maxTTL
+	}
+	return attachmentSettingView{
+		OSSEnabled:       s.storage.Enabled(),
+		CDNEnabled:       s.storage.CDNEnabled(),
+		CDNDomain:        s.storage.CDNDomain(),
+		TTLMinutes:       ttlMinutes,
+		TTLLabel:         formatAttachmentTTL(ttlMinutes),
+		MinTTLMinutes:    minAttachmentTTLMinutes,
+		MaxTTLMinutes:    maxTTL,
+		MaxFileMB:        maxFileMB,
+		MinFileMB:        minAttachmentMB,
+		MaxAllowedFileMB: maxAttachmentMB,
+		UpdatedByName:    updatedByName,
+		UpdatedAt:        updatedAt,
+	}, nil
+}
+
+func (s *mailService) handleGetAttachmentSetting(w http.ResponseWriter, r *http.Request, _ sessionUser) {
+	view, err := s.effectiveAttachmentSetting(r.Context())
+	if err != nil {
+		s.logger.Error("读取附件有效期配置失败", "error", err)
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "读取附件设置失败")
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *mailService) handleUpdateAttachmentSetting(w http.ResponseWriter, r *http.Request, user sessionUser) {
+	var req struct {
+		TTLMinutes int `json:"ttlMinutes"`
+		MaxFileMB  int `json:"maxFileMb"`
+	}
+	if err := readJSONLimited(w, r, &req, 64<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "请求内容无法解析")
+		return
+	}
+	current, err := s.effectiveAttachmentSetting(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "读取当前附件设置失败")
+		return
+	}
+	maxTTL := s.storage.MaxTTLMinutes()
+	if req.TTLMinutes < minAttachmentTTLMinutes || req.TTLMinutes > maxTTL {
+		if s.storage.CDNEnabled() {
+			writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", fmt.Sprintf("链接有效期必须在 %d 分钟～%s（%d 分钟）之间", minAttachmentTTLMinutes, formatAttachmentTTL(maxTTL), maxTTL))
+		} else {
+			writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", fmt.Sprintf("链接有效期必须在 %d 分钟～%s（%d 分钟）之间（OSS 预签名上限 7 天，如需最长 30 天请启用阿里云 CDN 鉴权）", minAttachmentTTLMinutes, formatAttachmentTTL(maxTTL), maxTTL))
+		}
+		return
+	}
+	maxMB := req.MaxFileMB
+	if maxMB == 0 {
+		maxMB = current.MaxFileMB
+	}
+	if maxMB < minAttachmentMB || maxMB > maxAttachmentMB {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", fmt.Sprintf("单文件上传上限必须在 %d～%d MB 之间", minAttachmentMB, maxAttachmentMB))
+		return
+	}
+	if _, err := s.store.SaveAttachmentSetting(r.Context(), req.TTLMinutes, maxMB, user.ID, user.DisplayName); err != nil {
+		s.logger.Error("保存附件有效期设置失败", "error", err)
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "保存附件设置失败")
+		return
+	}
+	view, err := s.effectiveAttachmentSetting(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "读取更新后的附件设置失败")
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *mailService) handleUploadAttachment(w http.ResponseWriter, r *http.Request, user sessionUser) {
+	if !s.storage.Enabled() {
+		writeError(w, http.StatusConflict, "OSS_NOT_CONFIGURED", "尚未配置阿里云 OSS，暂不支持上传文件。请管理员在服务端 .env 中配置 OSS_BUCKET 与 OSS_REGION 等参数")
+		return
+	}
+	setting, err := s.effectiveAttachmentSetting(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "读取附件设置失败")
+		return
+	}
+	maxBytes := int64(setting.MaxFileMB) << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(2<<20))
+
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "请使用 multipart/form-data 上传文件（字段名 file）")
+		return
+	}
+
+	var (
+		foundFile  bool
+		origName   string
+		headerType string
+		sizeBytes  int64
+		shaHex     string
+		tmpFile    *os.File
+	)
+	defer func() {
+		if tmpFile != nil {
+			name := tmpFile.Name()
+			_ = tmpFile.Close()
+			_ = os.Remove(name)
+		}
+	}()
+
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件大小超过管理员设置的上限（最大 %d MB）", setting.MaxFileMB))
+				return
+			}
+			writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "读取上传内容失败")
+			return
+		}
+		if part.FormName() != "file" {
+			_, _ = io.Copy(io.Discard, io.LimitReader(part, 64<<10))
+			_ = part.Close()
+			continue
+		}
+		foundFile = true
+		origName = sanitizeFileName(part.FileName())
+		headerType = strings.TrimSpace(part.Header.Get("Content-Type"))
+
+		tmpFile, err = os.CreateTemp("", "pmail-oss-upload-*")
+		if err != nil {
+			_ = part.Close()
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "创建临时上传文件失败")
+			return
+		}
+		hasher := sha256.New()
+		n, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(part, maxBytes+1))
+		_ = part.Close()
+		if copyErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(copyErr, &maxErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件大小超过管理员设置的上限（最大 %d MB）", setting.MaxFileMB))
+				return
+			}
+			writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "读取上传文件流失败")
+			return
+		}
+		if n > maxBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", fmt.Sprintf("文件大小超过管理员设置的上限（最大 %d MB）", setting.MaxFileMB))
+			return
+		}
+		sizeBytes = n
+		shaHex = hex.EncodeToString(hasher.Sum(nil))
+		break
+	}
+
+	if !foundFile || tmpFile == nil {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "请选择要上传的文件（字段名 file）")
+		return
+	}
+	if sizeBytes == 0 {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "不能上传空文件")
+		return
+	}
+
+	contentType := detectUploadContentType(tmpFile, headerType, origName)
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "准备上传文件流失败")
+		return
+	}
+
+	now := time.Now().UTC()
+	key := fmt.Sprintf("%s%04d/%02d/%s/%s", s.storage.Prefix(), now.Year(), int(now.Month()), randomToken()[:16], origName)
+	if err := s.storage.PutPrivate(r.Context(), key, tmpFile, sizeBytes, contentType); err != nil {
+		s.logger.Error("上传文件到 OSS 失败", "key", key, "error", err)
+		writeError(w, http.StatusBadGateway, "OSS_UPLOAD_FAILED", "上传文件到阿里云 OSS 失败："+err.Error())
+		return
+	}
+
+	ttl := time.Duration(setting.TTLMinutes) * time.Minute
+	downloadURL, expiresAt, err := s.storage.SignDownload(r.Context(), key, origName, ttl)
+	if err != nil {
+		_ = s.storage.Delete(context.Background(), key)
+		s.logger.Error("签发 OSS 下载链接失败", "key", key, "error", err)
+		writeError(w, http.StatusBadGateway, "OSS_SIGN_FAILED", "签发限时下载链接失败："+err.Error())
+		return
+	}
+
+	created, err := s.store.CreateAttachment(r.Context(), attachmentRecord{
+		ObjectKey:        key,
+		FileName:         origName,
+		ContentType:      contentType,
+		SizeBytes:        sizeBytes,
+		SHA256:           shaHex,
+		UploaderUserID:   user.ID,
+		UploaderUserName: user.DisplayName,
+		TTLMinutes:       setting.TTLMinutes,
+		ExpiresAt:        expiresAt,
+	})
+	if err != nil {
+		_ = s.storage.Delete(context.Background(), key)
+		s.logger.Error("保存附件记录失败", "key", key, "error", err)
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "保存附件记录失败")
+		return
+	}
+
+	writeOK(w, map[string]any{
+		"attachment":  toAttachmentItemView(created, time.Now()),
+		"downloadUrl": downloadURL,
+		"ttlMinutes":  setting.TTLMinutes,
+		"ttlLabel":    setting.TTLLabel,
+		"expiresAt":   expiresAt,
+		"cdnEnabled":  setting.CDNEnabled,
+	})
+}
+
+func detectUploadContentType(f *os.File, headerType, fileName string) string {
+	var detected string
+	var head [512]byte
+	if _, err := f.Seek(0, io.SeekStart); err == nil {
+		n, _ := f.Read(head[:])
+		if n > 0 {
+			if mt, _, err := mime.ParseMediaType(http.DetectContentType(head[:n])); err == nil {
+				detected = strings.ToLower(strings.TrimSpace(mt))
+			}
+		}
+	}
+	if isSafeInlineImageType(detected) {
+		return detected
+	}
+	if ext := strings.ToLower(filepath.Ext(fileName)); ext != "" {
+		if byExt := mime.TypeByExtension(ext); byExt != "" {
+			if mt, _, err := mime.ParseMediaType(byExt); err == nil && mt != "" {
+				mt = strings.ToLower(strings.TrimSpace(mt))
+				// Never trust extension alone to classify non-image bytes as an inline raster image.
+				if !isSafeInlineImageType(mt) {
+					return mt
+				}
+			}
+		}
+	}
+	if mt, _, err := mime.ParseMediaType(headerType); err == nil && mt != "" && mt != "application/octet-stream" {
+		mt = strings.ToLower(strings.TrimSpace(mt))
+		if !isSafeInlineImageType(mt) {
+			return mt
+		}
+	}
+	if detected != "" {
+		return detected
+	}
+	return "application/octet-stream"
+}
+
+func (s *mailService) handleListAttachments(w http.ResponseWriter, r *http.Request, user sessionUser) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	ownerFilter := ""
+	if !user.hasPermission(permAdmin) || r.URL.Query().Get("mine") == "true" {
+		ownerFilter = user.ID
+	}
+	list, err := s.store.ListAttachments(r.Context(), ownerFilter, limit)
+	if err != nil {
+		s.logger.Error("查询附件列表失败", "error", err)
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "查询附件列表失败")
+		return
+	}
+	now := time.Now()
+	views := make([]attachmentItemView, 0, len(list))
+	for _, rec := range list {
+		views = append(views, toAttachmentItemView(rec, now))
+	}
+	writeOK(w, views)
+}
+
+func (s *mailService) handleSignAttachment(w http.ResponseWriter, r *http.Request, user sessionUser) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusNotFound, "RESOURCE_NOT_FOUND", "附件记录不存在")
+		return
+	}
+	att, err := s.store.GetAttachment(r.Context(), id)
+	if errors.Is(err, errNotFound) {
+		writeError(w, http.StatusNotFound, "RESOURCE_NOT_FOUND", "附件记录不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "查询附件记录失败")
+		return
+	}
+	if !user.hasPermission(permAdmin) && att.UploaderUserID != user.ID {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "无权为他人上传的附件签发链接")
+		return
+	}
+	if !s.storage.Enabled() {
+		writeError(w, http.StatusConflict, "OSS_NOT_CONFIGURED", "尚未配置阿里云 OSS，无法签发下载链接")
+		return
+	}
+	setting, err := s.effectiveAttachmentSetting(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "读取附件有效期设置失败")
+		return
+	}
+	ttl := time.Duration(setting.TTLMinutes) * time.Minute
+	downloadURL, expiresAt, err := s.storage.SignDownload(r.Context(), att.ObjectKey, att.FileName, ttl)
+	if err != nil {
+		s.logger.Error("重新签发 OSS 下载链接失败", "id", id, "error", err)
+		writeError(w, http.StatusBadGateway, "OSS_SIGN_FAILED", "签发限时下载链接失败："+err.Error())
+		return
+	}
+	updated, err := s.store.UpdateAttachmentExpiry(r.Context(), att.ID, setting.TTLMinutes, expiresAt)
+	if err != nil {
+		updated = att
+		updated.TTLMinutes = setting.TTLMinutes
+		updated.ExpiresAt = expiresAt
+	}
+	writeOK(w, map[string]any{
+		"attachment":  toAttachmentItemView(updated, time.Now()),
+		"downloadUrl": downloadURL,
+		"ttlMinutes":  setting.TTLMinutes,
+		"ttlLabel":    setting.TTLLabel,
+		"expiresAt":   expiresAt,
+		"cdnEnabled":  setting.CDNEnabled,
+	})
+}
+
+func (s *mailService) handleDeleteAttachment(w http.ResponseWriter, r *http.Request, user sessionUser) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusNotFound, "RESOURCE_NOT_FOUND", "附件记录不存在")
+		return
+	}
+	att, err := s.store.GetAttachment(r.Context(), id)
+	if errors.Is(err, errNotFound) {
+		writeError(w, http.StatusNotFound, "RESOURCE_NOT_FOUND", "附件记录不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "查询附件记录失败")
+		return
+	}
+	if !user.hasPermission(permAdmin) && att.UploaderUserID != user.ID {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "无权删除他人上传的附件")
+		return
+	}
+	if s.storage.Enabled() {
+		if err := s.storage.Delete(r.Context(), att.ObjectKey); err != nil {
+			s.logger.Error("删除 OSS 附件对象失败", "id", id, "key", att.ObjectKey, "error", err)
+			writeError(w, http.StatusBadGateway, "OSS_DELETE_FAILED", "删除 OSS 文件失败："+err.Error())
+			return
+		}
+	}
+	if err := s.store.DeleteAttachment(r.Context(), att.ID); err != nil && !errors.Is(err, errNotFound) {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "删除附件记录失败")
+		return
+	}
+	writeOK(w, nil)
+}
+
+func (s *mailService) resolveComposeAttachments(ctx context.Context, user sessionUser, rawIDs []int64, forSend bool) ([]signedAttachmentLink, int, string, string) {
+	uniqueIDs := make([]int64, 0, len(rawIDs))
+	seen := make(map[int64]bool, len(rawIDs))
+	for _, id := range rawIDs {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return nil, 0, "", ""
+	}
+	if len(uniqueIDs) > maxAttachmentsPerCompose {
+		return nil, http.StatusBadRequest, "VALIDATION_ERROR", fmt.Sprintf("单封邮件最多附带 %d 个 OSS 附件", maxAttachmentsPerCompose)
+	}
+	records, err := s.store.GetAttachmentsByIDs(ctx, uniqueIDs)
+	if err != nil {
+		return nil, http.StatusInternalServerError, "INTERNAL_ERROR", "读取附件记录失败"
+	}
+	byID := make(map[int64]attachmentRecord, len(records))
+	for _, rec := range records {
+		byID[rec.ID] = rec
+	}
+	setting, err := s.effectiveAttachmentSetting(ctx)
+	if err != nil {
+		return nil, http.StatusInternalServerError, "INTERNAL_ERROR", "读取附件有效期设置失败"
+	}
+	ttl := time.Duration(setting.TTLMinutes) * time.Minute
+	links := make([]signedAttachmentLink, 0, len(uniqueIDs))
+	for _, id := range uniqueIDs {
+		rec, ok := byID[id]
+		if !ok {
+			return nil, http.StatusNotFound, "RESOURCE_NOT_FOUND", fmt.Sprintf("附件 #%d 不存在或已被删除", id)
+		}
+		if !user.hasPermission(permAdmin) && rec.UploaderUserID != user.ID {
+			return nil, http.StatusForbidden, "FORBIDDEN", "无权附加他人上传的文件"
+		}
+		var downloadURL string
+		var expiresAt time.Time
+		if s.storage.Enabled() {
+			downloadURL, expiresAt, err = s.storage.SignDownload(ctx, rec.ObjectKey, rec.FileName, ttl)
+			if err != nil {
+				s.logger.Error("签发邮件附件链接失败", "id", rec.ID, "error", err)
+				return nil, http.StatusBadGateway, "OSS_SIGN_FAILED", "签发附件下载链接失败：" + err.Error()
+			}
+			if forSend {
+				_, _ = s.store.UpdateAttachmentExpiry(ctx, rec.ID, setting.TTLMinutes, expiresAt)
+			}
+		} else if forSend {
+			return nil, http.StatusConflict, "OSS_NOT_CONFIGURED", "尚未配置阿里云 OSS，无法签发附件下载链接"
+		} else {
+			downloadURL = "#attachment-preview"
+			expiresAt = time.Now().Add(ttl)
+		}
+		links = append(links, signedAttachmentLink{
+			ID:          rec.ID,
+			FileName:    rec.FileName,
+			SizeBytes:   rec.SizeBytes,
+			ContentType: rec.ContentType,
+			URL:         downloadURL,
+			TTLMinutes:  setting.TTLMinutes,
+			ExpiresAt:   expiresAt,
+		})
+	}
+	return links, 0, "", ""
 }

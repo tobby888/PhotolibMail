@@ -6,7 +6,7 @@ PhotolibMail 是 PhotoLib 生态的统一邮件发信、多发信服务商调度
 - **零冗余权限系统**：登录鉴权与角色权限完全委托给 [PhotolibIdp](https://github.com/tobby888/PhotolibIdp)（`mail.compose` / `mail.templates` / `mail.admin`，系统管理员默认拥有全部权限）。
 - **动态多发信服务商**：支持在控制台动态增删改最多 20 个 SMTP 服务商、拖拽/上下调整优先级顺序、AES-256-GCM 密码加密、`from_address` 与登录名分离、默认 `Reply-To` / `Cc`、单服务商每分钟限频与自动顺延（Failover），并支持 `.env` 兜底。
 - **全生态模板中心**：统一托管公共邮件版式（`SHARED_LAYOUT`）及 PhotoLib（工时申报/审核通过/清算单/统计导出）、Deplyt（部署成功/版本切换成功）、自定义消息的全部模板；业务方发信时只需传 `templateCode` + 变量即可自动套用当前生效模板与 PhotoLib 品牌图标。
-- **自定义消息发信**：管理员与获授权的部长可直接从 PhotolibIdp 成员通讯录勾选收件人或输入外部邮箱，预览并逐人独立群发自定义邮件，实时查看进度与失败重发。
+- **自定义消息发信（富文本 + OSS 限时附件）**：管理员与获授权的部长可直接从 PhotolibIdp 成员通讯录勾选收件人或输入外部邮箱，使用可视化富文本编辑器排版正文（带服务端 XSS 清洗）、上传文件/图片到阿里云私有 OSS 并签发带有效期的下载链接（有效期与单文件上限由管理员统一管控），预览并逐人独立群发自定义邮件，实时查看进度与失败重发。
 
 ---
 
@@ -33,6 +33,8 @@ PhotolibMail 启动时自动执行 `CREATE TABLE IF NOT EXISTS`，全部表统�
 - `pmail_client`：PhotoLib / Deplyt 等接入应用的 API Token（SHA-256 哈希存储）
 - `pmail_batch`：自定义消息群发批次汇总
 - `pmail_message`：统一发信流水、异步队列、幂等键与重试状态
+- `pmail_setting`：管理员配置的 OSS 附件链接有效期与单文件上传上限
+- `pmail_attachment`：上传到阿里云 OSS 的文件元数据、SHA-256 与最近签发的链接过期时间
 
 ---
 
@@ -72,13 +74,13 @@ mail.example.com {
     encode zstd gzip
 
     request_body {
-        max_size 10MB
+        max_size 210MB
     }
 
     reverse_proxy 127.0.0.1:8092 {
         header_up X-Real-IP {remote_host}
         transport http {
-            response_header_timeout 120s
+            response_header_timeout 300s
         }
     }
 }

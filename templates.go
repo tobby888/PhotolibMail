@@ -696,9 +696,9 @@ func sanitizeCustomHTML(raw string) string {
 		return ""
 	}
 	allowedTags := map[string]bool{
-		"p": true, "br": true, "strong": true, "b": true, "em": true, "i": true, "u": true, "s": true,
+		"p": true, "br": true, "strong": true, "b": true, "em": true, "i": true, "u": true, "s": true, "strike": true,
 		"ul": true, "ol": true, "li": true, "blockquote": true, "pre": true, "code": true,
-		"h1": true, "h2": true, "h3": true, "h4": true, "hr": true, "a": true, "span": true, "div": true,
+		"h1": true, "h2": true, "h3": true, "h4": true, "hr": true, "a": true, "span": true, "div": true, "font": true,
 		"table": true, "thead": true, "tbody": true, "tr": true, "th": true, "td": true, "img": true,
 	}
 	dropContentTags := map[string]bool{
@@ -726,8 +726,14 @@ func sanitizeCustomHTML(raw string) string {
 				}
 				return
 			}
+			emitTag := tag
+			extraStyles := make([]string, 0, 2)
+			if tag == "font" {
+				emitTag = "span"
+			}
 			out.WriteByte('<')
-			out.WriteString(tag)
+			out.WriteString(emitTag)
+			hasStyle := false
 			for _, attr := range n.Attr {
 				key := strings.ToLower(attr.Key)
 				val := strings.TrimSpace(attr.Val)
@@ -738,32 +744,63 @@ func sanitizeCustomHTML(raw string) string {
 					}
 				case tag == "img" && key == "src":
 					if isSafeURL(val, true) {
-						out.WriteString(` src="` + html.EscapeString(val) + `" style="max-width:100%;height:auto;border-radius:6px;"`)
+						out.WriteString(` src="` + html.EscapeString(val) + `"`)
+						extraStyles = append(extraStyles, "max-width:100%", "height:auto", "border-radius:6px")
 					}
 				case tag == "img" && (key == "alt" || key == "width"):
 					out.WriteString(` ` + key + `="` + html.EscapeString(val) + `"`)
+				case tag == "font" && key == "color":
+					if isSafeCSSColor(val) {
+						extraStyles = append(extraStyles, "color:"+val)
+					}
 				case key == "style":
 					if safeStyle := sanitizeInlineStyle(val); safeStyle != "" {
-						out.WriteString(` style="` + html.EscapeString(safeStyle) + `"`)
+						extraStyles = append(extraStyles, safeStyle)
+						hasStyle = true
 					}
 				case (tag == "td" || tag == "th") && (key == "colspan" || key == "rowspan" || key == "align"):
 					out.WriteString(` ` + key + `="` + html.EscapeString(val) + `"`)
 				}
 			}
+			if !hasStyle {
+				switch emitTag {
+				case "blockquote":
+					extraStyles = append(extraStyles, "margin:12px 0", "padding:8px 14px", "border-left:3px solid #4682B4", "background-color:#f7f9fc", "color:#4a5a6a")
+				case "a":
+					extraStyles = append(extraStyles, "color:#2c5282", "text-decoration:underline")
+				case "hr":
+					extraStyles = append(extraStyles, "border:0", "border-top:1px solid #e3e9f0", "margin:16px 0")
+				case "pre":
+					extraStyles = append(extraStyles, "background-color:#f6f7fa", "padding:10px 12px", "border-radius:6px")
+				case "h2":
+					extraStyles = append(extraStyles, "font-size:18px", "margin:16px 0 8px", "color:#182433")
+				case "h3":
+					extraStyles = append(extraStyles, "font-size:15px", "margin:14px 0 6px", "color:#1f3b57")
+				}
+			}
+			if len(extraStyles) > 0 {
+				out.WriteString(` style="` + html.EscapeString(strings.Join(extraStyles, ";")) + `"`)
+			}
 			out.WriteByte('>')
-			if tag == "br" || tag == "hr" || tag == "img" {
+			if emitTag == "br" || emitTag == "hr" || emitTag == "img" {
 				return
 			}
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
 				renderNode(c)
 			}
-			out.WriteString("</" + tag + ">")
+			out.WriteString("</" + emitTag + ">")
 		}
 	}
 	for _, n := range nodes {
 		renderNode(n)
 	}
 	return strings.TrimSpace(out.String())
+}
+
+var safeColorPattern = regexp.MustCompile(`^(#[0-9A-Fa-f]{3,6}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|[A-Za-z]{3,20})$`)
+
+func isSafeCSSColor(v string) bool {
+	return safeColorPattern.MatchString(strings.TrimSpace(v))
 }
 
 func isSafeURL(raw string, allowDataImage bool) bool {
@@ -782,8 +819,9 @@ func sanitizeInlineStyle(raw string) string {
 	allowedProps := map[string]bool{
 		"color": true, "background-color": true, "font-weight": true, "font-style": true,
 		"text-decoration": true, "text-align": true, "font-size": true, "line-height": true,
-		"margin": true, "margin-top": true, "margin-bottom": true, "padding": true,
-		"border": true, "border-left": true, "border-bottom": true, "border-radius": true,
+		"margin": true, "margin-top": true, "margin-bottom": true, "padding": true, "padding-left": true,
+		"border": true, "border-left": true, "border-top": true, "border-bottom": true, "border-radius": true,
+		"max-width": true, "height": true, "display": true, "white-space": true,
 	}
 	parts := strings.Split(raw, ";")
 	kept := make([]string, 0, len(parts))

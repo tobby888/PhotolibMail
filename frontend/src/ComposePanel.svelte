@@ -1,6 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte'
   import { api, date } from './api.js'
+  import RichTextEditor from './RichTextEditor.svelte'
 
   let { session, onExpired } = $props()
 
@@ -11,8 +12,16 @@
   let manualInput = $state('')
   let subject = $state('')
   let body = $state('')
-  let format = $state('text')
+  let format = $state('html')
   let wrapLayout = $state(true)
+  let richEditor = $state(null)
+
+  let attachmentSetting = $state(null)
+  let attachedFiles = $state([]) // [{ attachment, downloadUrl, ttlLabel, expiresAt }]
+  let historyAttachments = $state([])
+  let uploadingFile = $state(false)
+  let draggingOver = $state(false)
+  let attachInputEl = $state(null)
 
   let previewHtml = $state('')
   let previewSubject = $state('')
@@ -37,18 +46,23 @@
     )
   })
   let selectedEmails = $derived(new Set(selected.map(r => r.email.toLowerCase())))
+  let attachedIdSet = $derived(new Set(attachedFiles.map(item => item.attachment.id)))
 
   async function loadInitial() {
     try {
-      const [users, batchList] = await Promise.all([
+      const [users, batchList, settingRes, attList] = await Promise.all([
         api('/api/v1/directory/users').catch(err => {
           directoryError = err.message
           return []
         }),
         api('/api/v1/compose/batches'),
+        api('/api/v1/settings/attachments').catch(() => null),
+        api('/api/v1/attachments?limit=30').catch(() => []),
       ])
       directory = users || []
       batches = batchList || []
+      attachmentSetting = settingRes
+      historyAttachments = attList || []
     } catch (err) {
       if (err.status === 401) onExpired()
       else error = err.message
@@ -61,6 +75,19 @@
       if (activeBatchDetail?.batch?.id && detailDialog?.open) {
         activeBatchDetail = await api(`/api/v1/compose/batches/${activeBatchDetail.batch.id}`)
       }
+    } catch (err) {
+      if (err.status === 401) onExpired()
+    }
+  }
+
+  async function refreshAttachments() {
+    try {
+      const [settingRes, attList] = await Promise.all([
+        api('/api/v1/settings/attachments'),
+        api('/api/v1/attachments?limit=30'),
+      ])
+      attachmentSetting = settingRes
+      historyAttachments = attList || []
     } catch (err) {
       if (err.status === 401) onExpired()
     }
@@ -137,6 +164,183 @@
     selected = selected.filter(r => r.email.toLowerCase() !== key)
   }
 
+  function escapeHtmlAttr(str) {
+    return String(str)
+      .replaceAll('&', '&amp;')
+      .replaceAll('"', '&quot;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+  }
+
+  async function uploadSingleFile(file) {
+    if (!attachmentSetting?.ossEnabled) {
+      error = '尚未配置阿里云 OSS，无法上传文件。请联系系统管理员配置服务端 OSS 参数。'
+      return null
+    }
+    const maxBytes = (attachmentSetting.maxFileMb || 50) * 1024 * 1024
+    if (file.size > maxBytes) {
+      error = `文件「${file.name}」超过管理员设置的单文件上限（最大 ${attachmentSetting.maxFileMb} MB）`
+      return null
+    }
+    uploadingFile = true
+    error = ''
+    try {
+      const formData = new FormData()
+      formData.append('file', file, file.name)
+      const res = await api('/api/v1/attachments', {
+        method: 'POST',
+        body: formData,
+      })
+      historyAttachments = [res.attachment, ...historyAttachments.filter(a => a.id !== res.attachment.id)]
+      return res
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+      return null
+    } finally {
+      uploadingFile = false
+    }
+  }
+
+  async function uploadImageForEditor(file) {
+    const res = await uploadSingleFile(file)
+    if (!res) return null
+    feedback = `图片「${res.attachment.fileName}」已上传至 OSS 并插入正文（有效期 ${res.ttlLabel}，有效至 ${date(res.expiresAt)}）`
+    return {
+      downloadUrl: res.downloadUrl,
+      fileName: res.attachment.fileName,
+      ttlLabel: res.ttlLabel,
+      expiresAt: res.expiresAt,
+    }
+  }
+
+  async function uploadFileAndAttach(file) {
+    const res = await uploadSingleFile(file)
+    if (!res) return null
+    if (!attachedIdSet.has(res.attachment.id)) {
+      attachedFiles = [...attachedFiles, res]
+    }
+    feedback = `文件「${res.attachment.fileName}」已上传到 OSS 并签发限时下载链接（有效期 ${res.ttlLabel}）`
+    return res
+  }
+
+  async function handleAttachInputChange(event) {
+    const files = Array.from(event.currentTarget?.files || [])
+    event.currentTarget.value = ''
+    for (const f of files) {
+      await uploadFileAndAttach(f)
+    }
+  }
+
+  async function handleDropFiles(event) {
+    event.preventDefault()
+    draggingOver = false
+    const files = Array.from(event.dataTransfer?.files || [])
+    for (const f of files) {
+      await uploadFileAndAttach(f)
+    }
+  }
+
+  function removeAttachedFile(id) {
+    attachedFiles = attachedFiles.filter(item => item.attachment.id !== id)
+  }
+
+  function insertAttachmentLinkIntoBody(item) {
+    const url = escapeHtmlAttr(item.downloadUrl)
+    const label = escapeHtmlAttr(`${item.attachment.fileName}（限时下载 · 有效期 ${item.ttlLabel}）`)
+    if (format === 'html' && richEditor) {
+      richEditor.insertHtml(`<p><a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a></p>`)
+    } else {
+      body = (body ? body + '\n' : '') + `${item.attachment.fileName}（有效期 ${item.ttlLabel}）：${item.downloadUrl}`
+    }
+    feedback = `已将「${item.attachment.fileName}」的限时下载链接插入正文`
+  }
+
+  function insertAttachmentImageIntoBody(item) {
+    if (!item.attachment.isImage) return
+    const url = escapeHtmlAttr(item.downloadUrl)
+    const alt = escapeHtmlAttr(item.attachment.fileName)
+    if (format !== 'html') {
+      format = 'html'
+    }
+    if (richEditor) {
+      richEditor.insertHtml(`<p><img src="${url}" alt="${alt}" style="max-width:100%;height:auto;border-radius:8px;" /></p>`)
+    } else {
+      body = (body ? body + '\n' : '') + `<p><img src="${url}" alt="${alt}" style="max-width:100%;height:auto;border-radius:8px;" /></p>`
+    }
+    feedback = `已将图片「${item.attachment.fileName}」插入富文本正文`
+  }
+
+  async function copyUrl(url, fileName, ttlLabel) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url)
+        feedback = `已复制「${fileName}」的限时下载链接（有效期 ${ttlLabel}）`
+      } else {
+        feedback = `下载链接（有效期 ${ttlLabel}）：${url}`
+      }
+    } catch {
+      feedback = `下载链接（有效期 ${ttlLabel}）：${url}`
+    }
+  }
+
+  async function attachFromHistory(att) {
+    if (attachedIdSet.has(att.id)) {
+      feedback = `文件「${att.fileName}」已在当前邮件附件列表中`
+      return
+    }
+    uploadingFile = true
+    error = ''
+    try {
+      const res = await api(`/api/v1/attachments/${att.id}/sign`, { method: 'POST' })
+      attachedFiles = [...attachedFiles, res]
+      historyAttachments = historyAttachments.map(a => a.id === att.id ? res.attachment : a)
+      feedback = `已附带「${att.fileName}」并按当前有效期（${res.ttlLabel}）重新签发链接`
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    } finally {
+      uploadingFile = false
+    }
+  }
+
+  async function copyFromHistory(att) {
+    uploadingFile = true
+    error = ''
+    try {
+      const res = await api(`/api/v1/attachments/${att.id}/sign`, { method: 'POST' })
+      historyAttachments = historyAttachments.map(a => a.id === att.id ? res.attachment : a)
+      await copyUrl(res.downloadUrl, att.fileName, res.ttlLabel)
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    } finally {
+      uploadingFile = false
+    }
+  }
+
+  async function deleteHistoryAttachment(att) {
+    if (!confirm(`确定删除文件「${att.fileName}」吗？将同步从阿里云 OSS 删除该对象。`)) return
+    error = ''
+    try {
+      await api(`/api/v1/attachments/${att.id}`, { method: 'DELETE' })
+      historyAttachments = historyAttachments.filter(a => a.id !== att.id)
+      attachedFiles = attachedFiles.filter(item => item.attachment.id !== att.id)
+      feedback = `已删除附件「${att.fileName}」`
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    }
+  }
+
+  function hasMeaningfulBody(raw, fmt) {
+    if (!raw || !raw.trim()) return false
+    if (fmt !== 'html') return true
+    if (/<img\b/i.test(raw)) return true
+    const textOnly = raw.replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim()
+    return textOnly.length > 0
+  }
+
   async function runPreview() {
     previewLoading = true
     error = ''
@@ -145,10 +349,11 @@
         method: 'POST',
         body: {
           subject: subject || '自定义消息预览',
-          body: body || '（请在此输入邮件正文内容）',
+          body: hasMeaningfulBody(body, format) ? body : (attachedFiles.length ? '' : '（请在此输入邮件正文内容）'),
           format,
           wrapLayout,
           recipientName: selected[0]?.name || '示例收件人',
+          attachmentIds: attachedFiles.map(item => item.attachment.id),
         },
       })
       previewSubject = res.subject
@@ -169,11 +374,18 @@
       error = '请至少选择或添加一位收件人'
       return
     }
-    if (!subject.trim() || !body.trim()) {
-      error = '请填写邮件主题和正文内容'
+    if (!subject.trim()) {
+      error = '请填写邮件主题'
       return
     }
-    if (!confirm(`确定向 ${selected.length} 位收件人独立发送这封邮件吗？（每人收到独立邮件，不会互相泄露邮箱）`)) return
+    if (!hasMeaningfulBody(body, format) && !attachedFiles.length) {
+      error = '请填写邮件正文内容或上传附件'
+      return
+    }
+    const attTip = attachedFiles.length
+      ? `（包含 ${attachedFiles.length} 个 OSS 限时附件，有效期 ${attachmentSetting?.ttlLabel || '由管理员配置'}）`
+      : ''
+    if (!confirm(`确定向 ${selected.length} 位收件人独立发送这封邮件吗？${attTip}（每人收到独立邮件，不会互相泄露邮箱）`)) return
     busy = true
     error = ''
     feedback = ''
@@ -186,14 +398,16 @@
           format,
           wrapLayout,
           recipients: selected,
+          attachmentIds: attachedFiles.map(item => item.attachment.id),
         },
       })
       feedback = `已创建发信批次 #${batch.id}（共 ${batch.totalCount} 位收件人），正在后台按发信服务商策略逐一投递`
       subject = ''
       body = ''
       selected = []
+      attachedFiles = []
       previewHtml = ''
-      await refreshBatches()
+      await Promise.all([refreshBatches(), refreshAttachments()])
     } catch (err) {
       if (err.status === 401) onExpired()
       else error = err.message
@@ -240,7 +454,7 @@
     <div class="panel-heading">
       <div>
         <h2>撰写自定义邮件</h2>
-        <p class="muted">支持从认证中心成员通讯录勾选或填写外部邮箱，自动套用统一邮件版式并逐人独立投递。</p>
+        <p class="muted">支持富文本可视化排版与阿里云 OSS 限时附件上传，自动套用统一版式并逐人独立投递。</p>
       </div>
     </div>
     <form class="panel-body form-stack" onsubmit={submitSend}>
@@ -299,16 +513,140 @@
 
       <div class="toolbar" style="justify-content:space-between">
         <div class="toolbar">
+          <label class="checkbox-inline"><input type="radio" name="fmt" value="html" bind:group={format} /> 富文本编辑（推荐）</label>
           <label class="checkbox-inline"><input type="radio" name="fmt" value="text" bind:group={format} /> 纯文本排版</label>
-          <label class="checkbox-inline"><input type="radio" name="fmt" value="html" bind:group={format} /> 富文本 HTML（自动安全过滤）</label>
         </div>
         <label class="checkbox-inline"><input type="checkbox" bind:checked={wrapLayout} /> 自动套用公共邮件版式</label>
       </div>
 
-      <label>
-        正文内容
-        <textarea rows="9" bind:value={body} required placeholder={format === 'text' ? '请输入正文内容，空行自动分段…' : '<p>支持安全 HTML 标签（p, strong, ul, ol, a, table 等）…</p>'}></textarea>
-      </label>
+      <div>
+        <div class="toolbar" style="justify-content:space-between;margin-bottom:6px">
+          <strong style="font-size:.88rem">正文内容</strong>
+          {#if format === 'html'}
+            <span class="form-hint">支持标题、加粗、列表、引用、颜色、链接{attachmentSetting?.ossEnabled ? '与直接粘贴/上传 OSS 图片' : ''}</span>
+          {/if}
+        </div>
+        {#if format === 'html'}
+          <RichTextEditor
+            bind:this={richEditor}
+            bind:value={body}
+            ossEnabled={Boolean(attachmentSetting?.ossEnabled)}
+            uploading={uploadingFile}
+            onUploadImage={uploadImageForEditor}
+            onUploadFile={uploadFileAndAttach}
+            placeholder="请输入邮件正文，可直接选中文字设置格式，或粘贴截图上传到 OSS…"
+          />
+        {:else}
+          <textarea rows="9" bind:value={body} placeholder="请输入纯文本正文内容，空行自动分段…"></textarea>
+        {/if}
+      </div>
+
+      <div class="oss-box">
+        <div class="toolbar" style="justify-content:space-between">
+          <div>
+            <strong style="font-size:.88rem">OSS 限时下载附件（已附带 {attachedFiles.length} 个）</strong>
+            {#if attachmentSetting?.ossEnabled}
+              <div class="form-hint" style="margin-top:2px">
+                文件存储于私有 OSS，发送时自动生成限时下载卡片；链接有效期由管理员统一设定为 <strong>{attachmentSetting.ttlLabel}</strong>，单文件最大 {attachmentSetting.maxFileMb} MB。
+              </div>
+            {:else}
+              <div class="form-hint" style="margin-top:2px">
+                服务端尚未配置阿里云 OSS（<code>OSS_BUCKET</code>），暂无法上传文件；配置并重启后即可使用。
+              </div>
+            {/if}
+          </div>
+          {#if attachmentSetting?.ossEnabled}
+            <button
+              type="button"
+              class="button compact"
+              disabled={uploadingFile}
+              onclick={() => attachInputEl?.click()}
+            >
+              {uploadingFile ? '上传中…' : '上传文件到 OSS'}
+            </button>
+          {/if}
+        </div>
+
+        {#if attachmentSetting?.ossEnabled}
+          <div
+            class={'oss-dropzone ' + (draggingOver ? 'drag-over' : '')}
+            role="region"
+            aria-label="拖拽上传文件区域"
+            ondragover={(e) => { e.preventDefault(); draggingOver = true }}
+            ondragleave={() => draggingOver = false}
+            ondrop={handleDropFiles}
+          >
+            <span>将文件拖放到此处，或点击上方「上传文件到 OSS」按钮（上传后自动附带到本封邮件，也可将链接插入正文）</span>
+          </div>
+        {/if}
+
+        <input
+          type="file"
+          multiple
+          style="display:none"
+          bind:this={attachInputEl}
+          onchange={handleAttachInputChange}
+        />
+
+        {#if attachedFiles.length}
+          <div class="oss-file-list">
+            {#each attachedFiles as item (item.attachment.id)}
+              <div class="oss-file-item">
+                <div class="oss-file-meta">
+                  <strong>{item.attachment.fileName}</strong>
+                  <span class="form-hint">
+                    {item.attachment.sizeLabel} · 有效期 {item.ttlLabel}（至 {date(item.expiresAt)}）
+                  </span>
+                </div>
+                <div class="actions">
+                  {#if item.attachment.isImage}
+                    <button type="button" class="button compact" onclick={() => insertAttachmentImageIntoBody(item)}>插入图片</button>
+                  {/if}
+                  <button type="button" class="button compact" onclick={() => insertAttachmentLinkIntoBody(item)}>插入正文链接</button>
+                  <button type="button" class="button compact" onclick={() => copyUrl(item.downloadUrl, item.attachment.fileName, item.ttlLabel)}>复制链接</button>
+                  <button type="button" class="button compact" onclick={() => removeAttachedFile(item.attachment.id)}>移出</button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if historyAttachments.length}
+          <details class="oss-history">
+            <summary>从已上传的 OSS 文件中选择（最近 {historyAttachments.length} 个）</summary>
+            <div class="oss-file-list" style="margin-top:8px">
+              {#each historyAttachments as att (att.id)}
+                <div class="oss-file-item">
+                  <div class="oss-file-meta">
+                    <div class="row-title">
+                      <strong>{att.fileName}</strong>
+                      <span class="status">{att.sizeLabel}</span>
+                      <span class={'status ' + (att.expired ? 'warn' : 'ok')}>
+                        {att.expired ? '上次链接已过期' : `有效至 ${date(att.expiresAt)}`}
+                      </span>
+                    </div>
+                    <span class="form-hint">上传时间：{date(att.createdAt)}{session.capabilities.admin ? ` · 上传人：${att.uploaderUserName || att.uploaderUserId}` : ''}</span>
+                  </div>
+                  <div class="actions">
+                    {#if attachmentSetting?.ossEnabled}
+                      <button
+                        type="button"
+                        class="button compact"
+                        disabled={uploadingFile || attachedIdSet.has(att.id)}
+                        onclick={() => attachFromHistory(att)}
+                      >
+                        {attachedIdSet.has(att.id) ? '已附带' : '附带到本邮件'}
+                      </button>
+                      <button type="button" class="button compact" disabled={uploadingFile} onclick={() => copyFromHistory(att)}>签发并复制</button>
+                    {/if}
+                    <button type="button" class="button compact destructive" onclick={() => deleteHistoryAttachment(att)}>删除</button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          </details>
+        {/if}
+      </div>
 
       <div class="actions">
         <button type="button" class="button" disabled={previewLoading} onclick={runPreview}>
@@ -325,7 +663,7 @@
     <div class="panel-heading">
       <div>
         <h2>发信效果预览</h2>
-        <p class="muted">{previewSubject ? `主题：${previewSubject}` : '点击左侧「预览最终效果」查看套用统一版式与品牌图标后的真实邮件样式。'}</p>
+        <p class="muted">{previewSubject ? `主题：${previewSubject}` : '点击左侧「预览最终效果」查看富文本、附件卡片与署名品牌图标的真实邮件样式。'}</p>
       </div>
       <button type="button" class="button compact" disabled={previewLoading} onclick={runPreview}>刷新预览</button>
     </div>
@@ -333,7 +671,7 @@
       {#if previewHtml}
         <iframe title="自定义邮件预览" class="preview-frame" sandbox="" srcdoc={previewHtml}></iframe>
       {:else}
-        <div class="empty">填写主题与正文后点击「预览最终效果」查看渲染结果。</div>
+        <div class="empty">填写主题与正文（或上传 OSS 附件）后点击「预览最终效果」查看渲染结果。</div>
       {/if}
     </div>
   </section>
