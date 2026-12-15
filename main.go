@@ -34,7 +34,17 @@ func run(logger *slog.Logger) error {
 	}
 	defer store.Close()
 
-	svc := newMailService(cfg, store, logger)
+	storage, err := newObjectStorage(cfg.oss)
+	if err != nil {
+		return err
+	}
+	if storage.Enabled() {
+		logger.Info("已启用阿里云 OSS 附件存储", "bucket", cfg.oss.Bucket, "region", cfg.oss.Region, "cdn", storage.CDNEnabled(), "maxTtlMinutes", storage.MaxTTLMinutes())
+	} else {
+		logger.Info("未配置阿里云 OSS，邮件附件上传功能处于关闭状态")
+	}
+
+	svc := newMailService(cfg, store, storage, logger)
 	svc.worker.start(ctx)
 	defer svc.worker.stop()
 
@@ -47,8 +57,8 @@ func run(logger *slog.Logger) error {
 		Addr:              cfg.listenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      120 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		WriteTimeout:      3 * time.Minute,
 		IdleTimeout:       time.Minute,
 		MaxHeaderBytes:    32 << 10,
 	}
@@ -76,7 +86,10 @@ func run(logger *slog.Logger) error {
 	}
 }
 
-func newMailService(cfg config, store mailStore, logger *slog.Logger) *mailService {
+func newMailService(cfg config, store mailStore, storage objectStorage, logger *slog.Logger) *mailService {
+	if storage == nil {
+		storage = disabledObjectStorage{}
+	}
 	cipher := newSecretCipher(cfg.encryptionKey)
 	if !cipher.encrypting() {
 		logger.Warn("未配置 MAIL_ENCRYPTION_KEY，发信服务商密码将以明文前缀保存，生产环境请务必设置密钥")
@@ -88,6 +101,7 @@ func newMailService(cfg config, store mailStore, logger *slog.Logger) *mailServi
 	return &mailService{
 		cfg:        cfg,
 		store:      store,
+		storage:    storage,
 		cipher:     cipher,
 		branding:   branding,
 		dispatcher: dispatcher,
@@ -139,6 +153,14 @@ func newServerHandler(svc *mailService, mountUI bool) (http.Handler, error) {
 	mux.HandleFunc("GET /api/v1/compose/batches/{id}", svc.auth.requirePermission(permCompose, svc.handleGetBatch))
 	mux.HandleFunc("POST /api/v1/compose/batches/{id}/retry", svc.auth.requirePermission(permCompose, svc.handleRetryBatch))
 
+	// Console: OSS Attachments & Admin Link TTL Settings
+	mux.HandleFunc("GET /api/v1/settings/attachments", svc.auth.requirePermission(permCompose, svc.handleGetAttachmentSetting))
+	mux.HandleFunc("PUT /api/v1/settings/attachments", svc.auth.requirePermission(permAdmin, svc.handleUpdateAttachmentSetting))
+	mux.HandleFunc("POST /api/v1/attachments", svc.auth.requirePermission(permCompose, svc.handleUploadAttachment))
+	mux.HandleFunc("GET /api/v1/attachments", svc.auth.requirePermission(permCompose, svc.handleListAttachments))
+	mux.HandleFunc("POST /api/v1/attachments/{id}/sign", svc.auth.requirePermission(permCompose, svc.handleSignAttachment))
+	mux.HandleFunc("DELETE /api/v1/attachments/{id}", svc.auth.requirePermission(permCompose, svc.handleDeleteAttachment))
+
 	// Console: Templates Center (requires mail.templates or admin)
 	mux.HandleFunc("GET /api/v1/console/templates", svc.auth.requirePermission(permTemplates, svc.handleConsoleListTemplates))
 	mux.HandleFunc("GET /api/v1/console/templates/{code}", svc.auth.requirePermission(permTemplates, svc.handleConsoleGetTemplate))
@@ -179,7 +201,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; frame-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
