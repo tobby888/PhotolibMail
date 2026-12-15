@@ -63,44 +63,32 @@ curl -fsS http://127.0.0.1:8092/healthz
    - 勾选允许登录的部长账号并为其分配 `mail.compose` 权限（系统管理员自动拥有全部权限）。
 2. 将 `IDP_CLIENT_ID` 与 `IDP_CLIENT_SECRET` 写入 `/opt/photolib-mail/.env`。
 
-### 2. Nginx 反向代理示范
+### 2. Caddy 反向代理示范
 
-业务服务（PhotoLib、Deplyt）同机直接访问 `http://127.0.0.1:8092`，无需绕公网；仅控制台通过 Nginx 暴露 HTTPS：
+业务服务（PhotoLib、Deplyt）同机直接访问 `http://127.0.0.1:8092`，无需绕公网；仅控制台通过 Caddy 暴露 HTTPS（自动签发与续期证书）：
 
-```nginx
-server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
-    server_name mail.example.com;
+```caddyfile
+mail.example.com {
+    encode zstd gzip
 
-    ssl_certificate     /etc/nginx/ssl/mail.example.com.pem;
-    ssl_certificate_key /etc/nginx/ssl/mail.example.com.key;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-
-    client_max_body_size 10m;
-
-    location = /healthz {
-        access_log off;
-        proxy_pass http://127.0.0.1:8092;
+    request_body {
+        max_size 10MB
     }
 
-    location = /auth/callback {
-        access_log off;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_pass http://127.0.0.1:8092;
-    }
-
-    location / {
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 120s;
-        proxy_pass http://127.0.0.1:8092;
+    reverse_proxy 127.0.0.1:8092 {
+        header_up X-Real-IP {remote_host}
+        transport http {
+            response_header_timeout 120s
+        }
     }
 }
+```
+
+配置完成后校验并热重载 Caddy：
+
+```sh
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload caddy
 ```
 
 ---
