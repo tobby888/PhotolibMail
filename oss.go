@@ -63,7 +63,12 @@ type objectStorage interface {
 	PutPrivate(ctx context.Context, key string, body io.Reader, size int64, contentType string) error
 	SignDownload(ctx context.Context, key, fileName string, ttl time.Duration) (string, time.Time, error)
 	Delete(ctx context.Context, key string) error
+	// GetObject reads a private object, failing with errObjectTooLarge beyond maxBytes
+	// and errNotFound when the key does not exist.
+	GetObject(ctx context.Context, key string, maxBytes int64) ([]byte, error)
 }
+
+var errObjectTooLarge = errors.New("object too large")
 
 type disabledObjectStorage struct{}
 
@@ -80,6 +85,9 @@ func (disabledObjectStorage) SignDownload(context.Context, string, string, time.
 }
 func (disabledObjectStorage) Delete(context.Context, string) error {
 	return errors.New("未配置阿里云 OSS")
+}
+func (disabledObjectStorage) GetObject(context.Context, string, int64) ([]byte, error) {
+	return nil, errors.New("未配置阿里云 OSS")
 }
 
 type aliyunOSSStorage struct {
@@ -210,6 +218,29 @@ func (s *aliyunOSSStorage) Delete(ctx context.Context, key string) error {
 		Key:    oss.Ptr(key),
 	})
 	return err
+}
+
+func (s *aliyunOSSStorage) GetObject(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
+	res, err := s.uploadClient.GetObject(ctx, &oss.GetObjectRequest{
+		Bucket: oss.Ptr(s.bucket),
+		Key:    oss.Ptr(key),
+	})
+	if err != nil {
+		var se *oss.ServiceError
+		if errors.As(err, &se) && se.StatusCode == 404 {
+			return nil, errNotFound
+		}
+		return nil, err
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errObjectTooLarge
+	}
+	return data, nil
 }
 
 // signAliyunCDNTypeA matches PhotoLib's AliyunCdnUrlSigner Type-A URL auth format:

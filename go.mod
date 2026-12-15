@@ -6,6 +6,7 @@ require (
 	github.com/aliyun/alibabacloud-oss-go-sdk-v2 v1.6.2
 	github.com/go-sql-driver/mysql v1.9.3
 	golang.org/x/net v0.39.0
+	golang.org/x/text v0.39.0
 )
 
 require (

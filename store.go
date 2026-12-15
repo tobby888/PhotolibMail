@@ -221,6 +221,12 @@ type mailStore interface {
 	ListAttachments(ctx context.Context, uploaderUserID string, limit int) ([]attachmentRecord, error)
 	UpdateAttachmentExpiry(ctx context.Context, id int64, ttlMinutes int, expiresAt time.Time) (attachmentRecord, error)
 	DeleteAttachment(ctx context.Context, id int64) error
+
+	// Personal address book
+	contactStore
+
+	// Compose drafts (content stored in OSS)
+	draftStore
 }
 
 var mysqlSchemaDDL = []string{
@@ -1418,6 +1424,10 @@ type memoryStore struct {
 	messages          map[int64]mailMessageRecord
 	attachments       map[int64]attachmentRecord
 	attachmentSetting *attachmentSettingRecord
+	nextContactID     int64
+	contacts          map[int64]contactRecord
+	nextDraftID       int64
+	drafts            map[int64]draftRecord
 }
 
 func newMemoryStore() *memoryStore {
@@ -1433,6 +1443,8 @@ func newMemoryStore() *memoryStore {
 		batches:          make(map[int64]composeBatchRecord),
 		messages:         make(map[int64]mailMessageRecord),
 		attachments:      make(map[int64]attachmentRecord),
+		contacts:         make(map[int64]contactRecord),
+		drafts:           make(map[int64]draftRecord),
 	}
 }
 

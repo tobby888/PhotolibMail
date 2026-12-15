@@ -97,6 +97,19 @@ func (f *fakeObjectStorage) SignDownload(_ context.Context, key, fileName string
 	return u, exp, nil
 }
 
+func (f *fakeObjectStorage) GetObject(_ context.Context, key string, maxBytes int64) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	obj, ok := f.objects[key]
+	if !ok {
+		return nil, errNotFound
+	}
+	if int64(len(obj.Data)) > maxBytes {
+		return nil, errObjectTooLarge
+	}
+	return bytes.Clone(obj.Data), nil
+}
+
 func (f *fakeObjectStorage) Delete(_ context.Context, key string) error {
 	f.mu.Lock()
 	delete(f.objects, key)
