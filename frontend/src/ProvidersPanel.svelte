@@ -1,0 +1,355 @@
+<script>
+  import { onMount } from 'svelte'
+  import { api, date } from './api.js'
+
+  let { session, onChanged, onExpired } = $props()
+
+  let providers = $state([])
+  let envFallback = $state(null)
+  let encrypting = $state(true)
+  let loading = $state(true)
+  let busy = $state(false)
+  let error = $state('')
+  let feedback = $state('')
+
+  let dialog
+  let testDialog
+  let editingId = $state(null)
+  let form = $state(emptyForm())
+  let testingProvider = $state(null)
+  let testTarget = $state('')
+
+  function emptyForm() {
+    return {
+      name: '',
+      host: '',
+      port: 465,
+      username: '',
+      password: '',
+      fromAddress: '',
+      fromName: '',
+      replyTo: '',
+      ccText: '',
+      security: 'SSL',
+      rateLimitPerMin: 0,
+      enabled: true,
+    }
+  }
+
+  async function reload() {
+    loading = true
+    error = ''
+    try {
+      const res = await api('/api/v1/providers')
+      providers = res.providers || []
+      envFallback = res.envFallback || null
+      encrypting = Boolean(res.encrypting)
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    } finally {
+      loading = false
+    }
+  }
+
+  onMount(() => {
+    testTarget = session.user?.email || ''
+    void reload()
+  })
+
+  function openCreate() {
+    editingId = null
+    form = emptyForm()
+    dialog.showModal()
+  }
+
+  function openEdit(p) {
+    editingId = p.id
+    form = {
+      name: p.name,
+      host: p.host,
+      port: p.port,
+      username: p.username,
+      password: '',
+      fromAddress: p.fromAddress || '',
+      fromName: p.fromName || '',
+      replyTo: p.replyTo || '',
+      ccText: (p.ccAddresses || []).join('\n'),
+      security: p.security || 'SSL',
+      rateLimitPerMin: p.rateLimitPerMin || 0,
+      enabled: Boolean(p.enabled),
+    }
+    dialog.showModal()
+  }
+
+  async function saveProvider(event) {
+    event.preventDefault()
+    if (busy) return
+    busy = true
+    error = ''
+    feedback = ''
+    try {
+      const ccAddresses = form.ccText.split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean)
+      const body = {
+        name: form.name,
+        driver: 'SMTP',
+        host: form.host,
+        port: Number(form.port),
+        username: form.username,
+        password: form.password,
+        fromAddress: form.fromAddress,
+        fromName: form.fromName,
+        replyTo: form.replyTo,
+        ccAddresses,
+        security: form.security,
+        rateLimitPerMin: Number(form.rateLimitPerMin) || 0,
+        enabled: Boolean(form.enabled),
+      }
+      if (editingId) {
+        await api(`/api/v1/providers/${editingId}`, { method: 'PUT', body })
+        feedback = `已更新发信服务商「${form.name}」`
+      } else {
+        await api('/api/v1/providers', { method: 'POST', body })
+        feedback = `已添加发信服务商「${form.name}」`
+      }
+      dialog.close()
+      await reload()
+      onChanged?.()
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    } finally {
+      busy = false
+    }
+  }
+
+  async function move(index, delta) {
+    const target = index + delta
+    if (busy || target < 0 || target >= providers.length) return
+    const copy = [...providers]
+    const [item] = copy.splice(index, 1)
+    copy.splice(target, 0, item)
+    busy = true
+    error = ''
+    try {
+      providers = await api('/api/v1/providers/order', {
+        method: 'PUT',
+        body: { ids: copy.map(p => p.id) },
+      })
+      feedback = '已更新发信服务商优先级顺序'
+      onChanged?.()
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    } finally {
+      busy = false
+    }
+  }
+
+  async function toggleEnabled(p) {
+    busy = true
+    error = ''
+    try {
+      await api(`/api/v1/providers/${p.id}`, {
+        method: 'PUT',
+        body: {
+          name: p.name,
+          driver: p.driver,
+          host: p.host,
+          port: p.port,
+          username: p.username,
+          password: '',
+          fromAddress: p.fromAddress || '',
+          fromName: p.fromName || '',
+          replyTo: p.replyTo || '',
+          ccAddresses: p.ccAddresses || [],
+          security: p.security,
+          rateLimitPerMin: p.rateLimitPerMin || 0,
+          enabled: !p.enabled,
+        },
+      })
+      feedback = `${!p.enabled ? '已启用' : '已停用'}发信服务商「${p.name}」`
+      await reload()
+      onChanged?.()
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    } finally {
+      busy = false
+    }
+  }
+
+  async function removeProvider(p) {
+    if (busy || !confirm(`确定删除发信服务商「${p.name}」吗？`)) return
+    busy = true
+    error = ''
+    try {
+      await api(`/api/v1/providers/${p.id}`, { method: 'DELETE' })
+      feedback = `已删除发信服务商「${p.name}」`
+      await reload()
+      onChanged?.()
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    } finally {
+      busy = false
+    }
+  }
+
+  function openTest(p) {
+    testingProvider = p
+    testTarget = testTarget || session.user?.email || ''
+    testDialog.showModal()
+  }
+
+  async function runTest(event) {
+    event.preventDefault()
+    if (busy || !testingProvider) return
+    busy = true
+    error = ''
+    feedback = ''
+    try {
+      const res = await api(`/api/v1/providers/${testingProvider.id}/test`, {
+        method: 'POST',
+        body: { to: testTarget.trim() },
+      })
+      testDialog.close()
+      feedback = `测试成功！已通过「${res.providerName}」(${res.fromAddress}) 向 ${res.email} 发送连通性测试邮件`
+      await reload()
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    } finally {
+      busy = false
+    }
+  }
+</script>
+
+{#if !encrypting}
+  <p class="notice warning">当前未配置 <code>MAIL_ENCRYPTION_KEY</code>，新保存的服务商密码将以明文前缀写入 MySQL。生产环境请务必配置密钥并重新保存密码。</p>
+{/if}
+{#if error}<p class="notice danger" role="alert">{error}</p>{/if}
+{#if feedback}<p class="notice success" role="status">{feedback}</p>{/if}
+
+<section class="panel">
+  <div class="panel-heading">
+    <div>
+      <h2>动态多发信服务商（SMTP 优先级顺延）</h2>
+      <p class="muted">发信时按列表顺序依次尝试已启用的服务商，任一服务商失败（超时、限频、认证失败、拒收）将自动顺延至下一个继续投递。</p>
+    </div>
+    <button class="button primary" onclick={openCreate}>+ 添加发信服务商</button>
+  </div>
+
+  {#if loading && !providers.length}
+    <p class="empty">正在读取发信服务商配置…</p>
+  {:else if !providers.length}
+    <p class="empty">尚未在后台配置发信服务商。点击右上角「添加发信服务商」新增 QQ 邮箱、企业邮、阿里云 DirectMail SMTP、Resend SMTP 或 Amazon SES。</p>
+  {/if}
+
+  {#each providers as p, idx (p.id)}
+    <div class="row">
+      <div class="row-content">
+        <div class="row-title">
+          <span class="status info">优先级 #{idx + 1}</span>
+          <strong>{p.name}</strong>
+          <code>{p.host}:{p.port} ({p.security})</code>
+          <span class={'status ' + (p.enabled ? 'ok' : 'err')}>{p.enabled ? '已启用' : '已停用'}</span>
+          <span class={'status ' + (p.passwordEncrypted ? 'ok' : 'warn')}>{p.passwordEncrypted ? 'AES-GCM 加密' : '明文存储'}</span>
+          {#if p.rateLimitPerMin > 0}<span class="status">限速 {p.rateLimitPerMin} 封/分</span>{/if}
+        </div>
+        <div class="metadata">
+          <span>发件地址：<code>{p.sender}</code>{#if p.fromName}（{p.fromName}）{/if}</span>
+          {#if p.username !== p.sender}<span>登录名：<code>{p.username}</code></span>{/if}
+          {#if p.replyTo}<span>Reply-To：<code>{p.replyTo}</code></span>{/if}
+          {#if p.ccAddresses?.length}<span>默认抄送：{p.ccAddresses.join('、')}</span>{/if}
+        </div>
+        <div class="metadata">
+          <span>最近成功：{date(p.lastSuccessAt)}</span>
+          {#if p.lastFailureAt}<span>最近失败：{date(p.lastFailureAt)}</span>{/if}
+          {#if p.lastError}<span style="color:#8e2537">最近报错：{p.lastError}</span>{/if}
+        </div>
+      </div>
+      <div class="actions">
+        <button class="button compact" disabled={busy || idx === 0} onclick={() => move(idx, -1)}>上移</button>
+        <button class="button compact" disabled={busy || idx === providers.length - 1} onclick={() => move(idx, 1)}>下移</button>
+        <button class="button compact" disabled={busy} onclick={() => openTest(p)}>测连通</button>
+        <button class="button compact" disabled={busy} onclick={() => toggleEnabled(p)}>{p.enabled ? '停用' : '启用'}</button>
+        <button class="button compact" disabled={busy} onclick={() => openEdit(p)}>编辑</button>
+        <button class="button compact destructive" disabled={busy} onclick={() => removeProvider(p)}>删除</button>
+      </div>
+    </div>
+  {/each}
+
+  {#if envFallback}
+    <div class="row" style="background:#f8fafc">
+      <div class="row-content">
+        <div class="row-title">
+          <span class="status">最后兜底</span>
+          <strong>服务器 .env 兜底配置</strong>
+          <code>{envFallback.host}:{envFallback.port} ({envFallback.security})</code>
+        </div>
+        <div class="metadata">
+          <span>发件地址：<code>{envFallback.sender}</code> · 排在全部后台发信服务商之后作为只读兜底。</span>
+        </div>
+      </div>
+    </div>
+  {/if}
+</section>
+
+<dialog bind:this={dialog}>
+  <form onsubmit={saveProvider}>
+    <h2>{editingId ? '编辑发信服务商' : '添加发信服务商'}</h2>
+    <div class="form-stack">
+      <label>服务商名称 <input bind:value={form.name} required maxlength="100" placeholder="例如：腾讯企业邮主账号 / 阿里邮件推送" /></label>
+      <div class="form-row-2">
+        <label>SMTP 服务器地址 <input bind:value={form.host} required placeholder="例如 smtp.exmail.qq.com" /></label>
+        <label>端口 <input type="number" min="1" max="65535" bind:value={form.port} required /></label>
+      </div>
+      <div class="form-row-2">
+        <label>
+          加密方式
+          <select bind:value={form.security}>
+            <option value="SSL">SSL / TLS（常用端口 465）</option>
+            <option value="STARTTLS">STARTTLS（常用端口 587）</option>
+            <option value="NONE">无加密（仅本地测试）</option>
+          </select>
+        </label>
+        <label>单服务商每分钟发信上限（0 为不限） <input type="number" min="0" max="10000" bind:value={form.rateLimitPerMin} /></label>
+      </div>
+      <div class="form-row-2">
+        <label>SMTP 登录名 <input bind:value={form.username} required placeholder="邮箱地址或 apikey" /></label>
+        <label>
+          {editingId ? '密码 / 授权码（留空保持原密码）' : '密码 / 授权码'}
+          <input type="password" bind:value={form.password} required={!editingId} autocomplete="new-password" />
+        </label>
+      </div>
+      <div class="form-row-2">
+        <label>发件地址（登录名不是邮箱时必填） <input bind:value={form.fromAddress} placeholder="例如 noreply@example.com" /></label>
+        <label>发件人显示名（可选） <input bind:value={form.fromName} placeholder="留空自动使用品牌名称" /></label>
+      </div>
+      <label>默认回信地址 Reply-To（可选） <input bind:value={form.replyTo} placeholder="例如 admin@example.com" /></label>
+      <label>默认抄送地址 Cc（可选，每行一个） <textarea rows="2" bind:value={form.ccText} placeholder="audit@example.com"></textarea></label>
+      <label class="checkbox-inline"><input type="checkbox" bind:checked={form.enabled} /> 启用该发信服务商</label>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="button" onclick={() => dialog.close()}>取消</button>
+      <button type="submit" class="button primary" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog bind:this={testDialog}>
+  {#if testingProvider}
+    <form onsubmit={runTest}>
+      <h2>测试发信服务商 · {testingProvider.name}</h2>
+      <p class="muted" style="margin-top:4px">仅使用此服务商发一封测试邮件（不触发顺延），验证认证与投递是否正常。</p>
+      <div class="form-stack" style="margin-top:14px">
+        <label>测试收件邮箱 <input type="email" bind:value={testTarget} required placeholder="you@example.com" /></label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="button" onclick={() => testDialog.close()}>取消</button>
+        <button type="submit" class="button primary" disabled={busy}>{busy ? '发送中…' : '立即发送测试信'}</button>
+      </div>
+    </form>
+  {/if}
+</dialog>

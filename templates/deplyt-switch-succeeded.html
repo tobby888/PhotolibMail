@@ -1,0 +1,59 @@
+        <tr>
+          <td style="background:#ffffff;border-radius:14px;border:1px solid #e3e9f0;overflow:hidden;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td style="background:#2c5282;background-image:linear-gradient(135deg,#3b6ea5 0%,#1f3b57 100%);padding:24px 30px;color:#ffffff;">
+                  <div style="font-size:12px;letter-spacing:2.5px;color:#d6e6f5;">DEPLYT VERSION SWITCH</div>
+                  <div style="font-size:22px;font-weight:700;margin-top:6px;color:#ffffff;">{{actionLabel}}成功通知</div>
+                  <div style="font-size:13px;margin-top:6px;color:#e7f0fa;">操作人：{{operator}} · {{finishedAt}}</div>
+                </td>
+              </tr>
+              <tr>
+                <td style="padding:24px 30px;font-size:14px;line-height:1.8;color:#1f2d3d;">
+                  <p style="margin:0 0 14px;">PhotoLib 生产环境已完成<strong>{{actionLabel}}</strong>，服务已重新启动并通过健康检查：</p>
+                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-size:13px;border:1px solid #e3e9f0;border-radius:8px;">
+                    <tr>
+                      <td style="padding:10px 14px;background:#f7f9fc;color:#5d677b;width:120px;border-bottom:1px solid #e3e9f0;">操作类型</td>
+                      <td style="padding:10px 14px;border-bottom:1px solid #e3e9f0;font-weight:600;">{{actionLabel}}</td>
+                    </tr>
+                    <tr>
+                      <td style="padding:10px 14px;background:#f7f9fc;color:#5d677b;border-bottom:1px solid #e3e9f0;">目标运行模式</td>
+                      <td style="padding:10px 14px;border-bottom:1px solid #e3e9f0;">{{formatLabel}}</td>
+                    </tr>
+                    <tr>
+                      <td style="padding:10px 14px;background:#f7f9fc;color:#5d677b;border-bottom:1px solid #e3e9f0;">目标制品</td>
+                      <td style="padding:10px 14px;border-bottom:1px solid #e3e9f0;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all;">{{artifactName}}</td>
+                    </tr>
+                    {{#commit}}
+                    <tr>
+                      <td style="padding:10px 14px;background:#f7f9fc;color:#5d677b;border-bottom:1px solid #e3e9f0;">目标 Commit</td>
+                      <td style="padding:10px 14px;border-bottom:1px solid #e3e9f0;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;">{{commit}}</td>
+                    </tr>
+                    {{/commit}}
+                    <tr>
+                      <td style="padding:10px 14px;background:#f7f9fc;color:#5d677b;border-bottom:1px solid #e3e9f0;">数据库回滚</td>
+                      <td style="padding:10px 14px;border-bottom:1px solid #e3e9f0;">{{databaseRestored}}</td>
+                    </tr>
+                    <tr>
+                      <td style="padding:10px 14px;background:#f7f9fc;color:#5d677b;border-bottom:1px solid #e3e9f0;">操作人</td>
+                      <td style="padding:10px 14px;border-bottom:1px solid #e3e9f0;">{{operator}}</td>
+                    </tr>
+                    <tr>
+                      <td style="padding:10px 14px;background:#f7f9fc;color:#5d677b;border-bottom:1px solid #e3e9f0;">记录 ID</td>
+                      <td style="padding:10px 14px;border-bottom:1px solid #e3e9f0;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;">{{deploymentId}}</td>
+                    </tr>
+                    <tr>
+                      <td style="padding:10px 14px;background:#f7f9fc;color:#5d677b;">完成时间</td>
+                      <td style="padding:10px 14px;">{{finishedAt}}</td>
+                    </tr>
+                  </table>
+                  {{#consoleUrl}}
+                  <div style="text-align:center;margin-top:22px;">
+                    <a href="{{consoleUrl}}" style="display:inline-block;background:#2c5282;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:10px 24px;border-radius:8px;">打开 Deplyt 控制台</a>
+                  </div>
+                  {{/consoleUrl}}
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>

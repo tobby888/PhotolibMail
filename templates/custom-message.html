@@ -1,0 +1,29 @@
+        <tr>
+          <td style="background:#ffffff;border-radius:14px;border:1px solid #e3e9f0;overflow:hidden;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td style="background:#4682B4;background-image:linear-gradient(135deg,#5a96c8 0%,#356b96 100%);padding:22px 28px;color:#ffffff;">
+                  <div style="font-size:21px;font-weight:700;color:#ffffff;">{{title}}</div>
+                  {{#senderName}}
+                  <div style="font-size:13px;margin-top:6px;color:#e8f2fb;">发送人：{{senderName}} · {{sentAt}}</div>
+                  {{/senderName}}
+                </td>
+              </tr>
+              <tr>
+                <td style="padding:24px 28px;font-size:14px;line-height:1.85;color:#1f2d3d;overflow-wrap:anywhere;word-break:break-word;">
+                  {{#recipientName}}
+                  <p style="margin:0 0 12px;font-weight:600;">{{recipientName}}，你好：</p>
+                  {{/recipientName}}
+                  {{bodyHtml}}
+                </td>
+              </tr>
+              {{#siteUrl}}
+              <tr>
+                <td align="center" style="padding:4px 28px 24px;">
+                  <a href="{{siteUrl}}" style="display:inline-block;background:#4682B4;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:10px 26px;border-radius:8px;">访问 {{siteName}}</a>
+                </td>
+              </tr>
+              {{/siteUrl}}
+            </table>
+          </td>
+        </tr>

@@ -1,0 +1,17 @@
+[Unit]
+Description=PhotoLib unified mail delivery and template service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=photolib-mail
+Group=photolib-mail
+WorkingDirectory=/opt/photolib-mail
+ExecStart=/opt/photolib-mail/photolib-mail
+PrivateTmp=true
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

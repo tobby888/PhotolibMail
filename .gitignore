@@ -1,0 +1,9 @@
+.env
+photolib-mail
+photolib-mail.exe
+frontend/node_modules/
+webui/dist/
+!webui/.keep
+*.log
+.idea/
+.DS_Store
