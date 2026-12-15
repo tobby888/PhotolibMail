@@ -192,8 +192,8 @@ func (s *mailService) requireAppClient(next func(http.ResponseWriter, *http.Requ
 
 func extractAPIToken(r *http.Request) string {
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
-		if tok, ok := strings.CutPrefix(auth, "Bearer "); ok {
-			return strings.TrimSpace(tok)
+		if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			return strings.TrimSpace(auth[7:])
 		}
 	}
 	return strings.TrimSpace(r.Header.Get("X-Mail-Token"))
@@ -477,7 +477,7 @@ func (s *mailService) handleAppSend(w http.ResponseWriter, r *http.Request, clie
 
 func (s *mailService) handleAppGetTemplate(w http.ResponseWriter, r *http.Request, client authenticatedClient) {
 	code := r.PathValue("code")
-	if !client.allowsTemplate(code) {
+	if code != templateCodeSharedLayout && !client.allowsTemplate(code) {
 		writeError(w, http.StatusForbidden, "FORBIDDEN", "当前应用无权读取该模板")
 		return
 	}
