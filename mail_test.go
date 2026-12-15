@@ -866,10 +866,10 @@ func TestOSSAttachmentUploadSignDeleteAndRichTextCompose(t *testing.T) {
 
 	// Minister sends rich-text email with inline OSS image + OSS attachment card
 	rec, batchBody := doJSON(t, handler, http.MethodPost, "/api/v1/compose/send", map[string]any{
-		"subject": "春季拍摄排班与海报",
-		"body":    fmt.Sprintf(`<h2>排班说明</h2><p><font color="#c0392b">请下载附件核对时间</font></p><p><img src="%s" alt="poster.png"></p><script>alert(9)</script>`, imgURL),
-		"format":  "html",
-		"wrapLayout": true,
+		"subject":       "春季拍摄排班与海报",
+		"body":          fmt.Sprintf(`<h2>排班说明</h2><p><font color="#c0392b">请下载附件核对时间</font></p><p><img src="%s" alt="poster.png"></p><script>alert(9)</script>`, imgURL),
+		"format":        "html",
+		"wrapLayout":    true,
 		"attachmentIds": []int64{attID},
 		"recipients": []map[string]string{
 			{"email": "member@example.test", "name": "陈同学"},
@@ -922,5 +922,40 @@ func TestOSSAttachmentUploadSignDeleteAndRichTextCompose(t *testing.T) {
 	storage.mu.Unlock()
 	if stillExists {
 		t.Fatalf("expected deleted attachment object %s removed from OSS", objKey)
+	}
+}
+
+func TestScopedClientCanReadSharedLayoutAndUseCaseInsensitiveBearer(t *testing.T) {
+	svc, handler, _ := newTestMailEnv(t, nil)
+	adminCookie := injectSession(svc, sessionUser{
+		ID: "1", Username: "admin", DisplayName: "系统管理员", Admin: true,
+		Permissions: []string{permAdmin},
+	})
+
+	rec, clientBody := doJSON(t, handler, http.MethodPost, "/api/v1/clients", map[string]any{
+		"name":             "PhotoLib",
+		"clientCode":       "photolib",
+		"allowedTemplates": []string{"photolib.*"},
+	}, adminCookie, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create client failed: %d %s", rec.Code, rec.Body.String())
+	}
+	token := clientBody["data"].(map[string]any)["token"].(string)
+
+	// Scoped photolib.* client can fetch SHARED_LAYOUT and use case-insensitive "bearer "
+	rec, layoutBody := doJSON(t, handler, http.MethodGet, "/api/v1/templates/SHARED_LAYOUT", nil, nil,
+		map[string]string{"Authorization": "bearer " + token})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected photolib.* client to read SHARED_LAYOUT, got %d %s", rec.Code, rec.Body.String())
+	}
+	if layoutBody["data"].(map[string]any)["code"] != templateCodeSharedLayout {
+		t.Fatalf("unexpected layout response: %v", layoutBody)
+	}
+
+	// Still cannot read other app templates (e.g. deplyt.*)
+	rec, _ = doJSON(t, handler, http.MethodGet, "/api/v1/templates/"+templateCodeDeplytDeploy, nil, nil,
+		map[string]string{"Authorization": "Bearer " + token})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for deplyt template on photolib client, got %d", rec.Code)
 	}
 }
