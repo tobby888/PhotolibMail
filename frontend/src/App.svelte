@@ -7,6 +7,7 @@
   import ClientsPanel from './ClientsPanel.svelte'
   import MessagesPanel from './MessagesPanel.svelte'
   import AttachmentSettingsPanel from './AttachmentSettingsPanel.svelte'
+  import ContactsPanel from './ContactsPanel.svelte'
 
   let session = $state(null)
   let loading = $state(true)
@@ -29,6 +30,7 @@
         const caps = data.capabilities || {}
         const allowed = {
           compose: caps.compose,
+          contacts: caps.compose,
           messages: caps.compose || caps.admin,
           templates: caps.templates,
           providers: caps.admin,
@@ -119,6 +121,7 @@
           <button class:active={activeTab === 'messages'} onclick={() => activeTab = 'messages'}>
             {session.capabilities.admin ? '全部发信流水' : '我的发信记录'}
           </button>
+          <button class:active={activeTab === 'contacts'} onclick={() => activeTab = 'contacts'}>我的通讯录</button>
         {/if}
         {#if session.capabilities.templates}
           <button class:active={activeTab === 'templates'} onclick={() => activeTab = 'templates'}>模板中心</button>
@@ -167,6 +170,8 @@
       <main class="content">
         {#if activeTab === 'compose' && session.capabilities.compose}
           <ComposePanel {session} onExpired={handleExpired} />
+        {:else if activeTab === 'contacts' && session.capabilities.compose}
+          <ContactsPanel onExpired={handleExpired} />
         {:else if activeTab === 'messages' && (session.capabilities.compose || session.capabilities.admin)}
           <MessagesPanel {session} onExpired={handleExpired} />
         {:else if activeTab === 'templates' && session.capabilities.templates}

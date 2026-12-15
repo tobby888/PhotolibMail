@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte'
   import { api, date } from './api.js'
   import RichTextEditor from './RichTextEditor.svelte'
+  import ExcelImportBox from './ExcelImportBox.svelte'
 
   let { session, onExpired } = $props()
 
@@ -10,6 +11,14 @@
   let search = $state('')
   let selected = $state([]) // [{ email, name }]
   let manualInput = $state('')
+  let recipientSource = $state('members') // members | contacts | excel | manual
+  let contacts = $state([])
+  let contactsLoaded = $state(false)
+  let contactSearch = $state('')
+  let recipientFilter = $state('')
+  let editingRecipient = $state(null) // lower-cased email being edited
+  let editRcptName = $state('')
+  let editRcptEmail = $state('')
   let subject = $state('')
   let body = $state('')
   let format = $state('html')
@@ -46,11 +55,23 @@
     )
   })
   let selectedEmails = $derived(new Set(selected.map(r => r.email.toLowerCase())))
+  let contactEmails = $derived(new Set(contacts.map(c => c.email.toLowerCase())))
+  let filteredContacts = $derived.by(() => {
+    const kw = contactSearch.trim().toLowerCase()
+    if (!kw) return contacts
+    return contacts.filter(c => c.name.toLowerCase().includes(kw) || c.email.toLowerCase().includes(kw))
+  })
+  let visibleSelected = $derived.by(() => {
+    const kw = recipientFilter.trim().toLowerCase()
+    if (!kw) return selected
+    return selected.filter(r => (r.name || '').toLowerCase().includes(kw) || r.email.toLowerCase().includes(kw))
+  })
+  let unsavedSelectedCount = $derived(selected.filter(r => !contactEmails.has(r.email.toLowerCase())).length)
   let attachedIdSet = $derived(new Set(attachedFiles.map(item => item.attachment.id)))
 
   async function loadInitial() {
     try {
-      const [users, batchList, settingRes, attList] = await Promise.all([
+      const [users, batchList, settingRes, attList, contactList] = await Promise.all([
         api('/api/v1/directory/users').catch(err => {
           directoryError = err.message
           return []
@@ -58,8 +79,13 @@
         api('/api/v1/compose/batches'),
         api('/api/v1/settings/attachments').catch(() => null),
         api('/api/v1/attachments?limit=30').catch(() => []),
+        api('/api/v1/contacts').catch(() => null),
       ])
       directory = users || []
+      if (contactList) {
+        contacts = contactList
+        contactsLoaded = true
+      }
       batches = batchList || []
       attachmentSetting = settingRes
       historyAttachments = attList || []
@@ -112,7 +138,7 @@
     if (selectedEmails.has(key)) {
       selected = selected.filter(r => r.email.toLowerCase() !== key)
     } else {
-      selected = [...selected, { email, name: u.displayName || u.username }]
+      selected = [...selected, { email, name: u.displayName || u.username, source: 'members' }]
     }
   }
 
@@ -123,7 +149,7 @@
       const email = u.email.trim()
       if (!seen.has(email.toLowerCase())) {
         seen.add(email.toLowerCase())
-        next.push({ email, name: u.displayName || u.username })
+        next.push({ email, name: u.displayName || u.username, source: 'members' })
       }
     }
     selected = next
@@ -150,7 +176,7 @@
       const key = email.toLowerCase()
       if (!seen.has(key)) {
         seen.add(key)
-        next.push({ email, name })
+        next.push({ email, name, source: 'manual' })
       }
     }
     selected = next
@@ -163,6 +189,123 @@
     const key = email.toLowerCase()
     selected = selected.filter(r => r.email.toLowerCase() !== key)
   }
+
+  // Merges recipients into the selection; returns how many were new.
+  function addRecipients(list, source) {
+    const next = [...selected]
+    const seen = new Set(next.map(r => r.email.toLowerCase()))
+    let added = 0
+    for (const item of list) {
+      const email = (item.email || '').trim()
+      if (!email) continue
+      const key = email.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      next.push({ email, name: (item.name || '').trim(), source })
+      added++
+    }
+    selected = next
+    return added
+  }
+
+  async function reloadContacts() {
+    try {
+      contacts = await api('/api/v1/contacts')
+      contactsLoaded = true
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    }
+  }
+
+  function toggleContact(c) {
+    const key = c.email.toLowerCase()
+    if (selectedEmails.has(key)) removeRecipient(c.email)
+    else addRecipients([c], 'contacts')
+  }
+
+  function selectAllContacts() {
+    const added = addRecipients(filteredContacts, 'contacts')
+    feedback = `已从通讯录添加 ${added} 位收件人`
+  }
+
+  async function saveContacts(list) {
+    const res = await api('/api/v1/contacts/batch', { method: 'POST', body: { contacts: list.map(r => ({ name: r.name || '', email: r.email })) } })
+    await reloadContacts()
+    return res
+  }
+
+  async function handleExcelImport(list, { saveToContacts }) {
+    const added = addRecipients(list, 'excel')
+    let msg = `已从表格添加 ${added} 位收件人${list.length - added ? `（${list.length - added} 位已在列表中）` : ''}`
+    if (saveToContacts) {
+      try {
+        const res = await saveContacts(list)
+        msg += `；通讯录新增 ${res.created} 位、更新 ${res.updated} 位`
+      } catch (err) {
+        if (err.status === 401) { onExpired(); return false }
+        error = `收件人已添加，但保存到通讯录失败：${err.message}`
+      }
+    }
+    feedback = msg
+    return true
+  }
+
+  async function saveSelectedToContacts() {
+    const list = selected.filter(r => !contactEmails.has(r.email.toLowerCase()))
+    if (!list.length) return
+    error = ''
+    try {
+      const res = await saveContacts(list)
+      feedback = `已将 ${res.created} 位收件人保存到我的通讯录`
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    }
+  }
+
+  async function saveOneToContacts(rcpt) {
+    error = ''
+    try {
+      await saveContacts([rcpt])
+      feedback = `已将 ${rcpt.name || rcpt.email} 保存到通讯录`
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    }
+  }
+
+  function startEditRecipient(rcpt) {
+    editingRecipient = rcpt.email.toLowerCase()
+    editRcptName = rcpt.name || ''
+    editRcptEmail = rcpt.email
+  }
+
+  function saveEditRecipient() {
+    const email = editRcptEmail.trim()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      error = `邮箱格式不正确：${email}`
+      return
+    }
+    const key = email.toLowerCase()
+    if (key !== editingRecipient && selectedEmails.has(key)) {
+      error = `收件人列表中已存在 ${email}`
+      return
+    }
+    selected = selected.map(r => r.email.toLowerCase() === editingRecipient ? { ...r, email, name: editRcptName.trim() } : r)
+    editingRecipient = null
+    error = ''
+  }
+
+  function removeVisibleRecipients() {
+    const drop = new Set(visibleSelected.map(r => r.email.toLowerCase()))
+    if (!drop.size) return
+    if (!confirm(`确定移除当前筛选出的 ${drop.size} 位收件人吗？`)) return
+    selected = selected.filter(r => !drop.has(r.email.toLowerCase()))
+    recipientFilter = ''
+  }
+
+  const sourceLabels = { members: '成员', contacts: '通讯录', excel: 'Excel', manual: '手动' }
 
   function escapeHtmlAttr(str) {
     return String(str)
@@ -397,7 +540,7 @@
           body,
           format,
           wrapLayout,
-          recipients: selected,
+          recipients: selected.map(r => ({ email: r.email, name: r.name || '' })),
           attachmentIds: attachedFiles.map(item => item.attachment.id),
         },
       })
@@ -462,47 +605,116 @@
         <div class="toolbar" style="justify-content:space-between;margin-bottom:6px">
           <strong style="font-size:.88rem">收件人（已选 {selected.length} 人）</strong>
           <div class="actions">
+            {#if unsavedSelectedCount}
+              <button type="button" class="button compact" onclick={saveSelectedToContacts}>保存 {unsavedSelectedCount} 位到通讯录</button>
+            {/if}
             {#if selected.length}
-              <button type="button" class="button compact" onclick={() => selected = []}>清空已选</button>
+              <button type="button" class="button compact" onclick={() => { if (confirm(`确定清空全部 ${selected.length} 位收件人吗？`)) { selected = []; recipientFilter = '' } }}>清空已选</button>
             {/if}
           </div>
         </div>
         {#if selected.length}
-          <div class="chip-list" style="margin-bottom:10px">
-            {#each selected as rcpt (rcpt.email.toLowerCase())}
-              <span class="chip">
-                <span>{rcpt.name ? `${rcpt.name} <${rcpt.email}>` : rcpt.email}</span>
-                <button type="button" aria-label="移除" onclick={() => removeRecipient(rcpt.email)}>×</button>
-              </span>
-            {/each}
+          <div class="recipient-manager">
+            {#if selected.length > 8}
+              <div class="toolbar">
+                <input class="toolbar-input" style="flex:1" placeholder="在已选收件人中搜索…" bind:value={recipientFilter} aria-label="筛选已选收件人" />
+                {#if recipientFilter.trim()}
+                  <span class="form-hint">{visibleSelected.length} 位匹配</span>
+                  <button type="button" class="button compact" disabled={!visibleSelected.length} onclick={removeVisibleRecipients}>移除匹配项</button>
+                {/if}
+              </div>
+            {/if}
+            <div class="recipient-list">
+              {#each visibleSelected as rcpt (rcpt.email.toLowerCase())}
+                <div class="recipient-item">
+                  {#if editingRecipient === rcpt.email.toLowerCase()}
+                    <input class="toolbar-input compact-input" bind:value={editRcptName} placeholder="姓名（可选）" aria-label="姓名" />
+                    <input class="toolbar-input compact-input" style="flex:2" bind:value={editRcptEmail} placeholder="邮箱" aria-label="邮箱"
+                      onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); saveEditRecipient() } else if (e.key === 'Escape') editingRecipient = null }} />
+                    <div class="actions">
+                      <button type="button" class="button compact primary" onclick={saveEditRecipient}>确定</button>
+                      <button type="button" class="button compact" onclick={() => editingRecipient = null}>取消</button>
+                    </div>
+                  {:else}
+                    <div class="recipient-meta">
+                      <strong>{rcpt.name || '（未填姓名）'}</strong>
+                      <span class="muted">{rcpt.email}</span>
+                      {#if rcpt.source}<span class="status">{sourceLabels[rcpt.source] || rcpt.source}</span>{/if}
+                    </div>
+                    <div class="actions">
+                      {#if !contactEmails.has(rcpt.email.toLowerCase())}
+                        <button type="button" class="button compact" title="保存到我的通讯录" onclick={() => saveOneToContacts(rcpt)}>存入通讯录</button>
+                      {/if}
+                      <button type="button" class="button compact" onclick={() => startEditRecipient(rcpt)}>编辑</button>
+                      <button type="button" class="button compact" aria-label={`移除 ${rcpt.email}`} onclick={() => removeRecipient(rcpt.email)}>移除</button>
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+              {#if !visibleSelected.length}
+                <span class="form-hint">没有匹配的已选收件人</span>
+              {/if}
+            </div>
           </div>
         {/if}
 
-        <div class="form-stack" style="gap:8px">
-          <div class="toolbar">
-            <input class="toolbar-input" style="flex:1" placeholder="搜索 PhotolibIdp 成员姓名、账号或邮箱…" bind:value={search} />
-            <button type="button" class="button compact" onclick={selectAllFiltered} disabled={!filteredMembers.length}>全选当前结果</button>
-          </div>
-          {#if directoryError}
-            <p class="form-hint">通讯录暂不可用（{directoryError}），仍可直接手动输入邮箱。</p>
-          {:else}
+        <div class="tabs-bar recipient-tabs" role="tablist" aria-label="添加收件人方式">
+          <button type="button" role="tab" aria-selected={recipientSource === 'members'} class={'tab-btn ' + (recipientSource === 'members' ? 'active' : '')} onclick={() => recipientSource = 'members'}>PhotolibIdp 成员</button>
+          <button type="button" role="tab" aria-selected={recipientSource === 'contacts'} class={'tab-btn ' + (recipientSource === 'contacts' ? 'active' : '')} onclick={() => recipientSource = 'contacts'}>我的通讯录{contacts.length ? `（${contacts.length}）` : ''}</button>
+          <button type="button" role="tab" aria-selected={recipientSource === 'excel'} class={'tab-btn ' + (recipientSource === 'excel' ? 'active' : '')} onclick={() => recipientSource = 'excel'}>Excel 导入</button>
+          <button type="button" role="tab" aria-selected={recipientSource === 'manual'} class={'tab-btn ' + (recipientSource === 'manual' ? 'active' : '')} onclick={() => recipientSource = 'manual'}>手动输入</button>
+        </div>
+
+        <div class="form-stack recipient-source" style="gap:8px">
+          {#if recipientSource === 'members'}
+            <div class="toolbar">
+              <input class="toolbar-input" style="flex:1" placeholder="搜索 PhotolibIdp 成员姓名、账号或邮箱…" bind:value={search} />
+              <button type="button" class="button compact" onclick={selectAllFiltered} disabled={!filteredMembers.length}>全选当前结果</button>
+            </div>
+            {#if directoryError}
+              <p class="form-hint">成员目录暂不可用（{directoryError}），可改用通讯录、Excel 导入或手动输入。</p>
+            {:else}
+              <div class="directory-box">
+                {#if !filteredMembers.length}
+                  <span class="form-hint">未找到带邮箱的匹配成员</span>
+                {/if}
+                {#each filteredMembers as u (u.id)}
+                  <label class="checkbox-inline" style="font-size:.86rem">
+                    <input type="checkbox" checked={selectedEmails.has(u.email.trim().toLowerCase())} onchange={() => toggleMember(u)} />
+                    <span><strong>{u.displayName}</strong> <span class="muted">(@{u.username}) · {u.email}</span></span>
+                  </label>
+                {/each}
+              </div>
+            {/if}
+          {:else if recipientSource === 'contacts'}
+            <div class="toolbar">
+              <input class="toolbar-input" style="flex:1" placeholder="搜索通讯录姓名或邮箱…" bind:value={contactSearch} />
+              <button type="button" class="button compact" onclick={selectAllContacts} disabled={!filteredContacts.length}>全选当前结果</button>
+              <button type="button" class="button compact" onclick={reloadContacts}>刷新</button>
+            </div>
             <div class="directory-box">
-              {#if !filteredMembers.length}
-                <span class="form-hint">未找到带邮箱的匹配成员</span>
+              {#if !contactsLoaded}
+                <span class="form-hint">通讯录加载失败，请点击刷新重试</span>
+              {:else if !contacts.length}
+                <span class="form-hint">通讯录为空。可在左侧「我的通讯录」页面添加，或在已选收件人中点「存入通讯录」。</span>
+              {:else if !filteredContacts.length}
+                <span class="form-hint">没有匹配的联系人</span>
               {/if}
-              {#each filteredMembers as u (u.id)}
+              {#each filteredContacts as c (c.id)}
                 <label class="checkbox-inline" style="font-size:.86rem">
-                  <input type="checkbox" checked={selectedEmails.has(u.email.trim().toLowerCase())} onchange={() => toggleMember(u)} />
-                  <span><strong>{u.displayName}</strong> <span class="muted">(@{u.username}) · {u.email}</span></span>
+                  <input type="checkbox" checked={selectedEmails.has(c.email.toLowerCase())} onchange={() => toggleContact(c)} />
+                  <span><strong>{c.name || '（未填姓名）'}</strong> <span class="muted">· {c.email}</span></span>
                 </label>
               {/each}
             </div>
+          {:else if recipientSource === 'excel'}
+            <ExcelImportBox confirmLabel="添加为收件人" showSaveOption onConfirm={handleExcelImport} {onExpired} />
+          {:else}
+            <div class="toolbar" style="align-items:stretch">
+              <textarea rows="3" style="flex:1" bind:value={manualInput} placeholder="手动添加外部邮箱（支持逗号、分号或换行分隔，也支持「姓名 <a@b.com>」）"></textarea>
+              <button type="button" class="button" onclick={addManualRecipients}>添加邮箱</button>
+            </div>
           {/if}
-
-          <div class="toolbar" style="align-items:stretch">
-            <textarea rows="2" style="flex:1" bind:value={manualInput} placeholder="手动添加外部邮箱（支持逗号、分号或换行分隔，也支持「姓名 <a@b.com>」）"></textarea>
-            <button type="button" class="button" onclick={addManualRecipients}>添加邮箱</button>
-          </div>
         </div>
       </div>
 

@@ -196,3 +196,19 @@ dialog::backdrop { background: #181e2b80; }
   .sidebar nav { display: flex; overflow-x: auto; padding: 2px 0; }
   .sidebar-footer { display: none; }
 }
+
+/* Recipients */
+.recipient-manager { display: grid; gap: 8px; margin-bottom: 10px; }
+.recipient-list { max-height: 260px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; background: white; }
+.recipient-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px; font-size: .86rem; }
+.recipient-item + .recipient-item { border-top: 1px solid var(--line); }
+.recipient-list > .form-hint { display: block; padding: 8px 10px; }
+.recipient-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.recipient-tabs { padding: 8px 0; background: transparent; border-bottom: 0; }
+.compact-input { min-width: 0 !important; flex: 1; padding: 5px 8px !important; font-size: .84rem; }
+.import-box { display: grid; gap: 8px; }
+.import-summary { display: grid; gap: 2px; font-size: .85rem; overflow-wrap: anywhere; }
+.import-row { display: flex; align-items: center; gap: 8px; font-size: .85rem; flex-wrap: wrap; }
+.import-row input[type="checkbox"] { width: auto; }
+.import-row .compact-input { max-width: 180px; }
+.import-email { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
