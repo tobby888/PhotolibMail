@@ -35,6 +35,13 @@
   let draggingOver = $state(false)
   let attachInputEl = $state(null)
 
+  let drafts = $state([])
+  let currentDraftId = $state(null)
+  let currentDraftSavedAt = $state(null)
+  let savedSnapshot = $state(emptySnapshot())
+  let savingDraft = $state(false)
+  let loadingDraftId = $state(null)
+
   let previewHtml = $state('')
   let previewSubject = $state('')
   let previewLoading = $state(false)
@@ -102,9 +109,27 @@
   let unsavedSelectedCount = $derived(selected.filter(r => !contactEmails.has(r.email.toLowerCase())).length)
   let attachedIdSet = $derived(new Set(attachedFiles.map(item => item.attachment.id)))
 
+  function draftPayload() {
+    return {
+      subject,
+      body,
+      format,
+      wrapLayout,
+      recipients: selected.map(r => ({ email: r.email, name: r.name || '', source: r.source || '' })),
+      attachmentIds: attachedFiles.map(item => item.attachment.id),
+    }
+  }
+  function emptySnapshot() {
+    return JSON.stringify({ subject: '', body: '', format: 'html', wrapLayout: true, recipients: [], attachmentIds: [] })
+  }
+  let currentSnapshot = $derived(JSON.stringify(draftPayload()))
+  let hasDraftableContent = $derived(Boolean(subject.trim() || hasMeaningfulBody(body, format) || selected.length || attachedFiles.length))
+  let isDirty = $derived(currentSnapshot !== savedSnapshot && hasDraftableContent)
+  let draftsEnabled = $derived(Boolean(attachmentSetting?.ossEnabled))
+
   async function loadInitial() {
     try {
-      const [users, batchList, settingRes, attList, contactList] = await Promise.all([
+      const [users, batchList, settingRes, attList, contactList, draftList] = await Promise.all([
         api('/api/v1/directory/users').catch(err => {
           directoryError = err.message
           return []
@@ -113,7 +138,9 @@
         api('/api/v1/settings/attachments').catch(() => null),
         api('/api/v1/attachments?limit=30').catch(() => []),
         api('/api/v1/contacts').catch(() => null),
+        api('/api/v1/drafts').catch(() => []),
       ])
+      drafts = draftList || []
       directory = users || []
       if (contactList) {
         contacts = contactList
@@ -152,7 +179,22 @@
     }
   }
 
+  function onBeforeUnload(event) {
+    if (isDirty) {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+  }
+
+  function onComposeKeydown(event) {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault()
+      void saveDraft()
+    }
+  }
+
   onMount(() => {
+    window.addEventListener('beforeunload', onBeforeUnload)
     void loadInitial()
     pollTimer = setInterval(() => {
       const hasRunning = batches.some(b => b.status === 'RUNNING') || activeBatchDetail?.batch?.status === 'RUNNING'
@@ -161,6 +203,7 @@
   })
 
   onDestroy(() => {
+    window.removeEventListener('beforeunload', onBeforeUnload)
     if (pollTimer) clearInterval(pollTimer)
   })
 
@@ -591,6 +634,140 @@
     }
   }
 
+  async function refreshDrafts() {
+    try {
+      drafts = await api('/api/v1/drafts')
+    } catch (err) {
+      if (err.status === 401) onExpired()
+    }
+  }
+
+  async function saveDraft({ asNew = false } = {}) {
+    if (savingDraft) return
+    if (!draftsEnabled) {
+      error = '草稿保存在阿里云 OSS 中，服务端尚未配置 OSS，暂无法保存草稿'
+      return
+    }
+    if (!hasDraftableContent) {
+      error = '草稿内容为空：请至少填写主题、正文、收件人或附件中的一项'
+      return
+    }
+    savingDraft = true
+    error = ''
+    const payload = draftPayload()
+    const snapshot = JSON.stringify(payload)
+    try {
+      const updating = currentDraftId && !asNew
+      const meta = await api(updating ? `/api/v1/drafts/${currentDraftId}` : '/api/v1/drafts', {
+        method: updating ? 'PUT' : 'POST',
+        body: payload,
+      })
+      currentDraftId = meta.id
+      currentDraftSavedAt = meta.updatedAt
+      savedSnapshot = snapshot
+      drafts = [meta, ...drafts.filter(d => d.id !== meta.id)]
+      feedback = `草稿已保存到 OSS（${date(meta.updatedAt)}）`
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else if (err.status === 404 && currentDraftId && !asNew) {
+        // The draft was deleted elsewhere: fall back to creating a new one.
+        currentDraftId = null
+        savingDraft = false
+        return saveDraft({ asNew: true })
+      } else error = `保存草稿失败：${err.message}`
+    } finally {
+      savingDraft = false
+    }
+  }
+
+  function resetCompose() {
+    subject = ''
+    body = ''
+    format = 'html'
+    wrapLayout = true
+    selected = []
+    attachedFiles = []
+    quickInput = ''
+    recipientFilter = ''
+    previewHtml = ''
+    previewSubject = ''
+    currentDraftId = null
+    currentDraftSavedAt = null
+    savedSnapshot = emptySnapshot()
+  }
+
+  function newCompose() {
+    if (isDirty && !confirm('当前邮件有未保存的修改，确定放弃并新建一封空白邮件吗？')) return
+    resetCompose()
+    error = ''
+    feedback = ''
+  }
+
+  async function openDraft(d) {
+    if (d.id === currentDraftId && !isDirty) return
+    const reloading = d.id === currentDraftId
+    if (isDirty && !confirm(reloading ? '确定放弃未保存的修改，恢复到草稿上次保存的内容吗？' : '当前邮件有未保存的修改，打开草稿会覆盖这些内容，确定继续吗？')) return
+    loadingDraftId = d.id
+    error = ''
+    feedback = ''
+    try {
+      const res = await api(`/api/v1/drafts/${d.id}`)
+      const c = res.content
+      // Re-sign attachments so the links are fresh; skip ones that were deleted.
+      const signed = []
+      const missing = []
+      for (const id of c.attachmentIds || []) {
+        try {
+          signed.push(await api(`/api/v1/attachments/${id}/sign`, { method: 'POST' }))
+        } catch (err) {
+          if (err.status === 401) throw err
+          missing.push(id)
+        }
+      }
+      subject = c.subject || ''
+      format = c.format === 'text' ? 'text' : 'html'
+      body = c.body || ''
+      wrapLayout = c.wrapLayout !== false
+      selected = (c.recipients || []).map(r => ({ email: r.email, name: r.name || '', source: r.source || 'manual' }))
+      attachedFiles = signed
+      quickInput = ''
+      recipientFilter = ''
+      previewHtml = ''
+      previewSubject = ''
+      currentDraftId = res.draft.id
+      currentDraftSavedAt = res.draft.updatedAt
+      // Missing attachments make the loaded state differ from what was saved.
+      savedSnapshot = missing.length ? '' : JSON.stringify(draftPayload())
+      feedback = `已打开草稿「${c.subject || '无主题'}」`
+      if (missing.length) error = `草稿中有 ${missing.length} 个附件已被删除或无权访问，已从本邮件移除`
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else if (err.code === 'DRAFT_CONTENT_MISSING') {
+        if (confirm(`${err.message}。是否删除这条草稿记录？`)) await deleteDraft(d, { skipConfirm: true })
+      } else error = `打开草稿失败：${err.message}`
+    } finally {
+      loadingDraftId = null
+    }
+  }
+
+  async function deleteDraft(d, { skipConfirm = false } = {}) {
+    if (!skipConfirm && !confirm(`确定删除草稿「${d.subject || '无主题'}」吗？OSS 中的草稿文件会一并删除。`)) return
+    error = ''
+    try {
+      await api(`/api/v1/drafts/${d.id}`, { method: 'DELETE' })
+      drafts = drafts.filter(x => x.id !== d.id)
+      if (currentDraftId === d.id) {
+        currentDraftId = null
+        currentDraftSavedAt = null
+        savedSnapshot = ''
+      }
+      feedback = '草稿已删除'
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = `删除草稿失败：${err.message}`
+    }
+  }
+
   async function submitSend(event) {
     event.preventDefault()
     if (busy) return
@@ -627,11 +804,17 @@
         },
       })
       feedback = `已创建发信批次 #${batch.id}（共 ${batch.totalCount} 位收件人），正在后台按发信服务商策略逐一投递`
-      subject = ''
-      body = ''
-      selected = []
-      attachedFiles = []
-      previewHtml = ''
+      const sentDraftId = currentDraftId
+      resetCompose()
+      if (sentDraftId) {
+        try {
+          await api(`/api/v1/drafts/${sentDraftId}`, { method: 'DELETE' })
+          drafts = drafts.filter(d => d.id !== sentDraftId)
+          feedback += '，对应草稿已自动删除'
+        } catch {
+          feedback += '（对应草稿未能自动删除，可在草稿箱中手动删除）'
+        }
+      }
       await Promise.all([refreshBatches(), refreshAttachments()])
     } catch (err) {
       if (err.status === 401) onExpired()
@@ -668,6 +851,8 @@
   }
 </script>
 
+<svelte:window onkeydown={onComposeKeydown} />
+
 {#if !session.configured}
   <p class="notice warning">当前尚未配置可用的发信服务商，暂无法实际外发邮件。请联系管理员在「发信服务商」添加 SMTP 邮箱。</p>
 {/if}
@@ -680,6 +865,18 @@
       <div>
         <h2>撰写自定义邮件</h2>
         <p class="muted">支持富文本可视化排版与阿里云 OSS 限时附件上传，自动套用统一版式并逐人独立投递。</p>
+      </div>
+      <div class="actions">
+        {#if currentDraftId}
+          <span class={'status ' + (isDirty ? 'warn' : 'ok')}>
+            {isDirty ? `草稿 #${currentDraftId} 有未保存的修改` : `草稿 #${currentDraftId} · 已保存 ${date(currentDraftSavedAt)}`}
+          </span>
+        {:else if isDirty}
+          <span class="status warn">未保存</span>
+        {/if}
+        {#if currentDraftId || hasDraftableContent}
+          <button type="button" class="button compact" onclick={newCompose}>新建邮件</button>
+        {/if}
       </div>
     </div>
     <form class="panel-body form-stack" onsubmit={submitSend}>
@@ -752,7 +949,7 @@
                 onpaste={onQuickPaste}
                 onfocus={() => suggestOpen = true}
                 onblur={() => setTimeout(() => suggestOpen = false, 150)}
-                placeholder="搜索成员/通讯录，或输入、粘贴邮箱后回车"
+                placeholder="搜索成员/通讯录或输入邮箱"
                 aria-label="添加收件人"
                 role="combobox"
                 aria-expanded={suggestOpen && suggestions.length > 0}
@@ -980,10 +1177,25 @@
         <button type="button" class="button" disabled={previewLoading} onclick={runPreview}>
           {previewLoading ? '生成预览中…' : '预览最终效果'}
         </button>
+        <button
+          type="button"
+          class="button"
+          disabled={savingDraft || !draftsEnabled || !hasDraftableContent}
+          title={draftsEnabled ? '保存到阿里云 OSS（Ctrl+S）' : '服务端未配置 OSS，无法保存草稿'}
+          onclick={() => saveDraft()}
+        >
+          {savingDraft ? '保存中…' : currentDraftId ? '保存草稿' : '存为草稿'}
+        </button>
+        {#if currentDraftId}
+          <button type="button" class="button" disabled={savingDraft || !draftsEnabled || !hasDraftableContent} onclick={() => saveDraft({ asNew: true })}>另存为新草稿</button>
+        {/if}
         <button type="submit" class="button primary" disabled={busy || !session.configured}>
           {busy ? '提交中…' : `发送邮件（${selected.length} 人）`}
         </button>
       </div>
+      {#if !draftsEnabled && attachmentSetting}
+        <p class="form-hint">草稿保存在阿里云 OSS 中，服务端配置 OSS 后即可使用草稿功能。</p>
+      {/if}
     </form>
   </section>
 
@@ -1004,6 +1216,47 @@
     </div>
   </section>
 </div>
+
+<section class="panel">
+  <div class="panel-heading">
+    <div>
+      <h2>草稿箱（{drafts.length}）</h2>
+      <p class="muted">草稿内容（主题、正文、收件人、附件）保存在阿里云私有 OSS 中，仅自己可见；发送成功后对应草稿会自动删除。</p>
+    </div>
+    <button type="button" class="button compact" onclick={refreshDrafts}>刷新</button>
+  </div>
+  {#if !drafts.length}
+    <p class="empty">{draftsEnabled ? '暂无草稿。撰写邮件时点击「存为草稿」或按 Ctrl+S 即可保存。' : '服务端尚未配置阿里云 OSS，暂无法使用草稿功能。'}</p>
+  {/if}
+  {#each drafts as d (d.id)}
+    <div class={'row' + (d.id === currentDraftId ? ' row-active' : '')}>
+      <div class="row-content">
+        <div class="row-title">
+          <strong>{d.subject || '（无主题）'}</strong>
+          {#if d.id === currentDraftId}<span class="status info">正在编辑</span>{/if}
+          <span class="status">{d.recipientCount} 位收件人</span>
+          {#if d.attachmentCount}<span class="status">{d.attachmentCount} 个附件</span>{/if}
+        </div>
+        <div class="metadata">
+          <span>最后保存：{date(d.updatedAt)}</span>
+          <span>创建：{date(d.createdAt)}</span>
+        </div>
+      </div>
+      <div class="actions">
+        {#if d.id === currentDraftId}
+          <button type="button" class="button compact" disabled={loadingDraftId !== null || !isDirty} onclick={() => openDraft(d)}>
+            {loadingDraftId === d.id ? '载入中…' : isDirty ? '放弃修改并重新载入' : '编辑中'}
+          </button>
+        {:else}
+          <button type="button" class="button compact primary" disabled={loadingDraftId !== null} onclick={() => openDraft(d)}>
+            {loadingDraftId === d.id ? '打开中…' : '继续编辑'}
+          </button>
+        {/if}
+        <button type="button" class="button compact destructive" onclick={() => deleteDraft(d)}>删除</button>
+      </div>
+    </div>
+  {/each}
+</section>
 
 <section class="panel">
   <div class="panel-heading">

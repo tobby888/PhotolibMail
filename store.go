@@ -224,6 +224,9 @@ type mailStore interface {
 
 	// Personal address book
 	contactStore
+
+	// Compose drafts (content stored in OSS)
+	draftStore
 }
 
 var mysqlSchemaDDL = []string{
@@ -1423,6 +1426,8 @@ type memoryStore struct {
 	attachmentSetting *attachmentSettingRecord
 	nextContactID     int64
 	contacts          map[int64]contactRecord
+	nextDraftID       int64
+	drafts            map[int64]draftRecord
 }
 
 func newMemoryStore() *memoryStore {
@@ -1439,6 +1444,7 @@ func newMemoryStore() *memoryStore {
 		messages:         make(map[int64]mailMessageRecord),
 		attachments:      make(map[int64]attachmentRecord),
 		contacts:         make(map[int64]contactRecord),
+		drafts:           make(map[int64]draftRecord),
 	}
 }
 

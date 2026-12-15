@@ -161,6 +161,13 @@ func newServerHandler(svc *mailService, mountUI bool) (http.Handler, error) {
 	mux.HandleFunc("PUT /api/v1/contacts/{id}", svc.auth.requirePermission(permCompose, svc.handleUpdateContact))
 	mux.HandleFunc("DELETE /api/v1/contacts/{id}", svc.auth.requirePermission(permCompose, svc.handleDeleteContact))
 
+	// Console: Compose drafts (content stored in private OSS, owner-only)
+	mux.HandleFunc("GET /api/v1/drafts", svc.auth.requirePermission(permCompose, svc.handleListDrafts))
+	mux.HandleFunc("POST /api/v1/drafts", svc.auth.requirePermission(permCompose, svc.handleCreateDraft))
+	mux.HandleFunc("GET /api/v1/drafts/{id}", svc.auth.requirePermission(permCompose, svc.handleGetDraft))
+	mux.HandleFunc("PUT /api/v1/drafts/{id}", svc.auth.requirePermission(permCompose, svc.handleUpdateDraft))
+	mux.HandleFunc("DELETE /api/v1/drafts/{id}", svc.auth.requirePermission(permCompose, svc.handleDeleteDraft))
+
 	// Console: OSS Attachments & Admin Link TTL Settings
 	mux.HandleFunc("GET /api/v1/settings/attachments", svc.auth.requirePermission(permCompose, svc.handleGetAttachmentSetting))
 	mux.HandleFunc("PUT /api/v1/settings/attachments", svc.auth.requirePermission(permAdmin, svc.handleUpdateAttachmentSetting))
