@@ -25,6 +25,8 @@ const (
 	templateCodeDeplytDeploy   = "deplyt.deploy.succeeded"
 	templateCodeDeplytSwitch   = "deplyt.switch.succeeded"
 	templateCodeCustomMessage  = "custom.message"
+	templateCodeIdpVerify      = "idp.register.verification"
+	templateCodeIdpReset       = "idp.password.reset"
 
 	logoContentID      = "brand-logo"
 	maxTemplateSubject = 200
@@ -53,7 +55,7 @@ type templateVariableDef struct {
 
 type builtinTemplateDef struct {
 	Code           string                `json:"code"`
-	Category       string                `json:"category"` // "layout", "photolib", "deplyt", "custom"
+	Category       string                `json:"category"` // "layout", "photolib", "deplyt", "idp", "custom"
 	Name           string                `json:"name"`
 	Description    string                `json:"description"`
 	DefaultSubject string                `json:"defaultSubject"`
@@ -347,6 +349,50 @@ var builtinTemplates = []builtinTemplateDef{
 			"deploymentId":     "dep-20261215-02",
 			"finishedAt":       "2026-12-15 14:10:05",
 			"consoleUrl":       "https://deploy.example.com",
+		},
+	},
+	{
+		Code:           templateCodeIdpVerify,
+		Category:       "idp",
+		Name:           "PhotolibIdp · 注册邮箱验证码",
+		Description:    "新成员在统一认证中心注册时，用于验证邮箱归属的一次性验证码邮件。验证码不会写入主题，也不会保存在发信流水中。",
+		DefaultSubject: "【{{siteName}}】注册邮箱验证码",
+		File:           "templates/idp-register-verification.html",
+		Variables: []templateVariableDef{
+			{Name: "code", Label: "邮箱验证码", Required: true},
+			{Name: "expiresMinutes", Label: "有效期（分钟）", Required: true},
+			{Name: "recipientEmail", Label: "收件邮箱"},
+			{Name: "idpUrl", Label: "认证中心地址"},
+			{Name: "siteName", Label: "品牌名称"},
+		},
+		SampleValues: map[string]string{
+			"code":           "482913",
+			"expiresMinutes": "10",
+			"recipientEmail": "member@example.com",
+			"idpUrl":         "https://auth.example.com",
+		},
+	},
+	{
+		Code:           templateCodeIdpReset,
+		Category:       "idp",
+		Name:           "PhotolibIdp · 重置登录密码",
+		Description:    "成员在统一认证中心通过「忘记密码」申请重置时发送的一次性重置链接邮件。链接不会保存在发信流水中。",
+		DefaultSubject: "【{{siteName}}】重置统一认证登录密码",
+		File:           "templates/idp-password-reset.html",
+		Variables: []templateVariableDef{
+			{Name: "recipientName", Label: "收件人姓名", Required: true},
+			{Name: "username", Label: "登录账号", Required: true},
+			{Name: "resetUrl", Label: "重置密码链接", Required: true},
+			{Name: "expiresMinutes", Label: "有效期（分钟）", Required: true},
+			{Name: "requestedAt", Label: "申请时间"},
+			{Name: "siteName", Label: "品牌名称"},
+		},
+		SampleValues: map[string]string{
+			"recipientName":  "示例成员",
+			"username":       "member",
+			"resetUrl":       "https://auth.example.com/#reset-password?token=示例链接",
+			"expiresMinutes": "30",
+			"requestedAt":    "2026-12-16 10:30",
 		},
 	},
 	{
