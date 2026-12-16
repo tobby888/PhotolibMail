@@ -142,6 +142,8 @@ func newServerHandler(svc *mailService, mountUI bool) (http.Handler, error) {
 	// Unified Machine-to-Machine Mail API (for PhotoLib, Deplyt, PhotolibIdp, etc.)
 	mux.HandleFunc("GET /api/v1/send/status", svc.requireAppClient(svc.handleAppSendStatus))
 	mux.HandleFunc("POST /api/v1/send", svc.requireAppClient(svc.handleAppSend))
+	mux.HandleFunc("GET /api/v1/send/{id}", svc.requireAppClient(svc.handleAppGetMessage))
+	mux.HandleFunc("POST /api/v1/send/{id}/cancel", svc.requireAppClient(svc.handleAppCancelMessage))
 	mux.HandleFunc("GET /api/v1/templates/{code}", svc.requireAppClient(svc.handleAppGetTemplate))
 	mux.HandleFunc("POST /api/v1/templates/{code}/render", svc.requireAppClient(svc.handleAppRenderTemplate))
 
@@ -152,6 +154,7 @@ func newServerHandler(svc *mailService, mountUI bool) (http.Handler, error) {
 	mux.HandleFunc("GET /api/v1/compose/batches", svc.auth.requirePermission(permCompose, svc.handleListBatches))
 	mux.HandleFunc("GET /api/v1/compose/batches/{id}", svc.auth.requirePermission(permCompose, svc.handleGetBatch))
 	mux.HandleFunc("POST /api/v1/compose/batches/{id}/retry", svc.auth.requirePermission(permCompose, svc.handleRetryBatch))
+	mux.HandleFunc("POST /api/v1/compose/batches/{id}/cancel", svc.auth.requirePermission(permCompose, svc.handleCancelBatch))
 
 	// Console: Recipient spreadsheet import & personal address book (requires mail.compose)
 	mux.HandleFunc("POST /api/v1/recipients/import", svc.auth.requirePermission(permCompose, svc.handleImportRecipients))
@@ -202,6 +205,7 @@ func newServerHandler(svc *mailService, mountUI bool) (http.Handler, error) {
 	// Console: Delivery Logs (admin sees all; mail.compose sees own messages)
 	mux.HandleFunc("GET /api/v1/messages", svc.auth.requirePermission(permCompose, svc.handleListMessages))
 	mux.HandleFunc("POST /api/v1/messages/{id}/retry", svc.auth.requirePermission(permCompose, svc.handleRetryMessage))
+	mux.HandleFunc("POST /api/v1/messages/{id}/cancel", svc.auth.requirePermission(permCompose, svc.handleCancelMessage))
 
 	if mountUI {
 		if err := registerUI(mux); err != nil {

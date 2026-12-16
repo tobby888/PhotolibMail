@@ -7,6 +7,7 @@ PhotolibMail 是 PhotoLib 生态的统一邮件发信、多发信服务商调度
 - **动态多发信服务商**：支持在控制台动态增删改最多 20 个 SMTP 服务商、拖拽/上下调整优先级顺序、AES-256-GCM 密码加密、`from_address` 与登录名分离、默认 `Reply-To` / `Cc`、单服务商每分钟限频与自动顺延（Failover），并支持 `.env` 兜底。
 - **全生态模板中心**：统一托管公共邮件版式（`SHARED_LAYOUT`）及 PhotoLib（工时申报/审核通过/清算单/统计导出）、Deplyt（部署成功/版本切换成功）、自定义消息的全部模板；业务方发信时只需传 `templateCode` + 变量即可自动套用当前生效模板与 PhotoLib 品牌图标。
 - **自定义消息发信（富文本 + OSS 限时附件）**：管理员与获授权的部长可通过四种方式添加收件人：勾选 PhotolibIdp 成员、从个人通讯录选择、导入 Excel/CSV（自动识别「姓名」「邮箱」列）或手动输入外部邮箱，并可在发送前逐个编辑、移除已选收件人；每位用户拥有仅自己可见的通讯录，支持手动添加与 Excel 批量导入。撰写中的邮件可随时保存为草稿（Ctrl+S），草稿内容以 JSON 形式存放在阿里云私有 OSS（`<附件前缀>/drafts/`），MySQL 仅保存索引，发送成功后自动删除对应草稿。使用可视化富文本编辑器排版正文（带服务端 XSS 清洗）、上传文件/图片到阿里云私有 OSS 并签发带有效期的下载链接（有效期与单文件上限由管理员统一管控），预览并逐人独立群发自定义邮件，实时查看进度与失败重发。
+- **服务端定时发送**：撰写自定义邮件时可勾选「定时发送」并选择北京时间（最多提前 30 天）。邮件在提交时即渲染并写入 MySQL 队列（`PENDING` + `next_attempt_at = scheduled_at`），到点由服务端后台 worker 自动投递，不依赖浏览器或客户端在线，服务重启后仍会继续发送（停机期间到点的邮件在启动后立即补发）。发送前可在「批次记录」中整批取消，或在发信流水中逐封取消；带 OSS 附件的定时邮件，其下载链接有效期从计划发送时间起算。
 
 ---
 
@@ -22,6 +23,12 @@ go vet ./...
 CGO_ENABLED=0 go build -trimpath -o photolib-mail .
 ```
 
+定时发送的 MySQL 集成测试默认跳过，需指向一个可清空的测试库才会运行（会删除并重建其中的 `pmail_batch` / `pmail_message` 表）：
+
+```sh
+PMAIL_TEST_MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/pmail_test?parseTime=true&loc=Asia%2FShanghai' go test -run MySQL ./...
+```
+
 ---
 
 ## MySQL 表说明
@@ -31,8 +38,10 @@ PhotolibMail 启动时自动执行 `CREATE TABLE IF NOT EXISTS`，全部表统�
 - `pmail_provider`：多发信服务商（SMTP）配置、顺序与健康状态
 - `pmail_template`：公共版式与各业务模板自定义版本（乐观锁）
 - `pmail_client`：PhotoLib / Deplyt 等接入应用的 API Token（SHA-256 哈希存储）
-- `pmail_batch`：自定义消息群发批次汇总
-- `pmail_message`：统一发信流水、异步队列、幂等键与重试状态
+- `pmail_batch`：自定义消息群发批次汇总（含定时发送时间 `scheduled_at` 与已取消数量）
+- `pmail_message`：统一发信流水、异步/定时队列、幂等键与重试状态
+
+> 升级说明：旧版本数据库会在启动时自动补齐 `pmail_batch.scheduled_at`、`pmail_batch.canceled_count`、`pmail_message.scheduled_at` 三列，无需手动迁移。
 - `pmail_setting`：管理员配置的 OSS 附件链接有效期与单文件上传上限
 - `pmail_attachment`：上传到阿里云 OSS 的文件元数据、SHA-256 与最近签发的链接过期时间
 
@@ -102,8 +111,11 @@ sudo systemctl reload caddy
 - `GET /api/v1/send/status`：查询发信通道配置状态与首选发件地址。
 - `POST /api/v1/send`：统一发信入口，支持：
   - `mode`: `"sync"`（立即投递并返回结果）或 `"async"`（入队异步投递并指数退避重试）
+  - `scheduledAt`: 可选定时发送时间（RFC 3339，如 `2026-01-02T09:00:00+08:00`；不带时区时按北京时间解析），最多提前 30 天。传入后默认按 `async` 处理（与 `mode: "sync"` 同时使用会返回 400）；已到期或过去的时间视为立即发送。响应中返回 `scheduledAt`。
   - `idempotencyKey`: 可选幂等键，防止网络重试导致重复发信
   - `templateCode` + `variables`: **推荐模式**，自动套用公共版式、校验必填变量、内嵌 PhotoLib 品牌图标并发送
   - 直发模式（`subject` + `html` / `plainText` + 可选 `wrapLayout` / `inlineImages`）
+- `GET /api/v1/send/{id}`：查询本应用发出的某封邮件的状态（`PENDING` / `SENDING` / `SENT` / `FAILED` / `CANCELED`、`scheduledAt`、`sentAt` 等）。
+- `POST /api/v1/send/{id}/cancel`：取消本应用尚未开始投递（`PENDING`）的邮件，常用于撤回定时邮件；已在投递或已完成时返回 409。
 - `GET /api/v1/templates/{code}`：获取当前生效的模板与公共版式。
 - `POST /api/v1/templates/{code}/render`：仅按指定模板渲染 HTML / 纯文本（支持 `EMAIL` / `PREVIEW` / `INBOX`），供 PhotoLib 预览、导出 PDF 与写入站内信快照复用。

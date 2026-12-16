@@ -80,20 +80,42 @@ type composeBatchRecord struct {
 	TotalCount     int        `json:"totalCount"`
 	SentCount      int        `json:"sentCount"`
 	FailedCount    int        `json:"failedCount"`
-	Status         string     `json:"status"` // RUNNING, COMPLETED
+	CanceledCount  int        `json:"canceledCount"`
+	Status         string     `json:"status"` // SCHEDULED, RUNNING, COMPLETED, CANCELED
+	ScheduledAt    *time.Time `json:"scheduledAt,omitempty"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
 }
 
 const (
-	msgStatusPending = "PENDING"
-	msgStatusSending = "SENDING"
-	msgStatusSent    = "SENT"
-	msgStatusFailed  = "FAILED"
+	msgStatusPending  = "PENDING"
+	msgStatusSending  = "SENDING"
+	msgStatusSent     = "SENT"
+	msgStatusFailed   = "FAILED"
+	msgStatusCanceled = "CANCELED"
 
+	batchStatusScheduled = "SCHEDULED"
 	batchStatusRunning   = "RUNNING"
 	batchStatusCompleted = "COMPLETED"
+	batchStatusCanceled  = "CANCELED"
 )
+
+// deriveBatchStatus maps message counters to a batch status. A batch whose
+// scheduled time is still in the future and has nothing delivered yet is
+// SCHEDULED; once nothing is pending it is COMPLETED, or CANCELED when every
+// message was canceled before delivery.
+func deriveBatchStatus(sent, failed, canceled, pending int, scheduledAt *time.Time, now time.Time) string {
+	if pending > 0 {
+		if scheduledAt != nil && scheduledAt.After(now) && sent == 0 && failed == 0 {
+			return batchStatusScheduled
+		}
+		return batchStatusRunning
+	}
+	if canceled > 0 && sent == 0 && failed == 0 {
+		return batchStatusCanceled
+	}
+	return batchStatusCompleted
+}
 
 type mailMessageRecord struct {
 	ID               int64      `json:"id"`
@@ -119,6 +141,7 @@ type mailMessageRecord struct {
 	MaxAttempts      int        `json:"maxAttempts"`
 	NextAttemptAt    *time.Time `json:"nextAttemptAt,omitempty"`
 	ErrorMessage     string     `json:"errorMessage,omitempty"`
+	ScheduledAt      *time.Time `json:"scheduledAt,omitempty"`
 	CreatedAt        time.Time  `json:"createdAt"`
 	SentAt           *time.Time `json:"sentAt,omitempty"`
 	UpdatedAt        time.Time  `json:"updatedAt"`
@@ -211,6 +234,9 @@ type mailStore interface {
 	RequeueMessage(ctx context.Context, id int64) (mailMessageRecord, error)
 	RequeueFailedBatchMessages(ctx context.Context, batchID int64) (int, error)
 	RecoverInterruptedMessages(ctx context.Context, reason string) (int64, error)
+	// Scheduled sending: only PENDING (not yet claimed by the worker) messages can be canceled.
+	CancelPendingMessage(ctx context.Context, id int64, reason string) (mailMessageRecord, error)
+	CancelPendingBatchMessages(ctx context.Context, batchID int64, reason string) (int, error)
 
 	// Attachment Settings & Records
 	GetAttachmentSetting(ctx context.Context) (attachmentSettingRecord, bool, error)
@@ -395,10 +421,37 @@ func openMySQLStore(ctx context.Context, dsn string) (*mysqlStore, error) {
 	return s, nil
 }
 
+// mysqlColumnMigration adds a column to a table created by an earlier release.
+// MySQL 8 has no "ADD COLUMN IF NOT EXISTS", so presence is checked first.
+type mysqlColumnMigration struct {
+	Table      string
+	Column     string
+	Definition string
+}
+
+var mysqlColumnMigrations = []mysqlColumnMigration{
+	{Table: "pmail_message", Column: "scheduled_at", Definition: "DATETIME NULL AFTER error_message"},
+	{Table: "pmail_batch", Column: "scheduled_at", Definition: "DATETIME NULL AFTER status"},
+	{Table: "pmail_batch", Column: "canceled_count", Definition: "INT NOT NULL DEFAULT 0 AFTER failed_count"},
+}
+
 func (s *mysqlStore) migrate(ctx context.Context) error {
 	for _, stmt := range mysqlSchemaDDL {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("初始化 MySQL 表结构失败：%w", err)
+		}
+	}
+	for _, m := range mysqlColumnMigrations {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS
+			WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?`, m.Table, m.Column).Scan(&n); err != nil {
+			return fmt.Errorf("检查 MySQL 表结构失败：%w", err)
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+m.Table+" ADD COLUMN "+m.Column+" "+m.Definition); err != nil {
+			return fmt.Errorf("升级 MySQL 表结构失败（%s.%s）：%w", m.Table, m.Column, err)
 		}
 	}
 	return nil
@@ -886,24 +939,32 @@ func (s *mysqlStore) TouchClientLastUsed(ctx context.Context, id int64, at time.
 	return err
 }
 
+const batchSelectCols = `id, sender_user_id, sender_user_name, subject, body_html, wrap_layout,
+	total_count, sent_count, failed_count, canceled_count, status, scheduled_at, created_at, finished_at`
+
 func scanBatch(scanner interface{ Scan(...any) error }) (composeBatchRecord, error) {
 	var b composeBatchRecord
-	var finished sql.NullTime
+	var scheduled, finished sql.NullTime
 	err := scanner.Scan(&b.ID, &b.SenderUserID, &b.SenderUserName, &b.Subject, &b.BodyHTML, &b.WrapLayout,
-		&b.TotalCount, &b.SentCount, &b.FailedCount, &b.Status, &b.CreatedAt, &finished)
+		&b.TotalCount, &b.SentCount, &b.FailedCount, &b.CanceledCount, &b.Status, &scheduled, &b.CreatedAt, &finished)
 	if err != nil {
 		return composeBatchRecord{}, err
 	}
+	b.ScheduledAt = toTimePtr(scheduled)
 	b.FinishedAt = toTimePtr(finished)
 	return b, nil
 }
 
 func (s *mysqlStore) CreateBatch(ctx context.Context, b composeBatchRecord) (composeBatchRecord, error) {
 	now := time.Now()
+	status := batchStatusRunning
+	if b.ScheduledAt != nil && b.ScheduledAt.After(now) {
+		status = batchStatusScheduled
+	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO pmail_batch
-		(sender_user_id, sender_user_name, subject, body_html, wrap_layout, total_count, sent_count, failed_count, status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
-		b.SenderUserID, b.SenderUserName, b.Subject, b.BodyHTML, b.WrapLayout, b.TotalCount, batchStatusRunning, now,
+		(sender_user_id, sender_user_name, subject, body_html, wrap_layout, total_count, sent_count, failed_count, canceled_count, status, scheduled_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
+		b.SenderUserID, b.SenderUserName, b.Subject, b.BodyHTML, b.WrapLayout, b.TotalCount, status, nullableTime(b.ScheduledAt), now,
 	)
 	if err != nil {
 		return composeBatchRecord{}, err
@@ -916,8 +977,7 @@ func (s *mysqlStore) CreateBatch(ctx context.Context, b composeBatchRecord) (com
 }
 
 func (s *mysqlStore) GetBatch(ctx context.Context, id int64) (composeBatchRecord, error) {
-	b, err := scanBatch(s.db.QueryRowContext(ctx, `SELECT id, sender_user_id, sender_user_name, subject, body_html, wrap_layout,
-		total_count, sent_count, failed_count, status, created_at, finished_at FROM pmail_batch WHERE id=?`, id))
+	b, err := scanBatch(s.db.QueryRowContext(ctx, `SELECT `+batchSelectCols+` FROM pmail_batch WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return composeBatchRecord{}, errNotFound
 	}
@@ -931,12 +991,10 @@ func (s *mysqlStore) ListBatches(ctx context.Context, senderUserID string, limit
 	var rows *sql.Rows
 	var err error
 	if senderUserID != "" {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, sender_user_id, sender_user_name, subject, body_html, wrap_layout,
-			total_count, sent_count, failed_count, status, created_at, finished_at
+		rows, err = s.db.QueryContext(ctx, `SELECT `+batchSelectCols+`
 			FROM pmail_batch WHERE sender_user_id=? ORDER BY id DESC LIMIT ?`, senderUserID, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, sender_user_id, sender_user_name, subject, body_html, wrap_layout,
-			total_count, sent_count, failed_count, status, created_at, finished_at
+		rows, err = s.db.QueryContext(ctx, `SELECT `+batchSelectCols+`
 			FROM pmail_batch ORDER BY id DESC LIMIT ?`, limit)
 	}
 	if err != nil {
@@ -955,24 +1013,32 @@ func (s *mysqlStore) ListBatches(ctx context.Context, senderUserID string, limit
 }
 
 func (s *mysqlStore) RefreshBatchProgress(ctx context.Context, batchID int64) (composeBatchRecord, error) {
-	var total, sent, failed, pending int
+	var total, sent, failed, canceled, pending int
 	err := s.db.QueryRowContext(ctx, `SELECT
 		COUNT(*),
 		COALESCE(SUM(CASE WHEN status='SENT' THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN status='FAILED' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status='CANCELED' THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN status IN ('PENDING','SENDING') THEN 1 ELSE 0 END), 0)
-		FROM pmail_message WHERE batch_id=?`, batchID).Scan(&total, &sent, &failed, &pending)
+		FROM pmail_message WHERE batch_id=?`, batchID).Scan(&total, &sent, &failed, &canceled, &pending)
 	if err != nil {
 		return composeBatchRecord{}, err
 	}
-	status := batchStatusRunning
+	var scheduled sql.NullTime
+	if err := s.db.QueryRowContext(ctx, `SELECT scheduled_at FROM pmail_batch WHERE id=?`, batchID).Scan(&scheduled); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return composeBatchRecord{}, errNotFound
+		}
+		return composeBatchRecord{}, err
+	}
+	now := time.Now()
+	status := deriveBatchStatus(sent, failed, canceled, pending, toTimePtr(scheduled), now)
 	var finishedAt sql.NullTime
 	if pending == 0 {
-		status = batchStatusCompleted
-		finishedAt = sql.NullTime{Time: time.Now(), Valid: true}
+		finishedAt = sql.NullTime{Time: now, Valid: true}
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE pmail_batch SET total_count=?, sent_count=?, failed_count=?, status=?, finished_at=? WHERE id=?`,
-		total, sent, failed, status, finishedAt, batchID)
+	_, err = s.db.ExecContext(ctx, `UPDATE pmail_batch SET total_count=?, sent_count=?, failed_count=?, canceled_count=?, status=?, finished_at=? WHERE id=?`,
+		total, sent, failed, canceled, status, finishedAt, batchID)
 	if err != nil {
 		return composeBatchRecord{}, err
 	}
@@ -982,18 +1048,18 @@ func (s *mysqlStore) RefreshBatchProgress(ctx context.Context, batchID int64) (c
 const msgSelectCols = `id, batch_id, idempotency_key, source_app, sender_user_id, sender_user_name, template_code,
 	recipient_email, recipient_name, from_name, subject, html_body, plain_text, inline_images_json,
 	status, priority, provider_id, provider_name, from_address, attempts, max_attempts, next_attempt_at,
-	error_message, created_at, sent_at, updated_at`
+	error_message, scheduled_at, created_at, sent_at, updated_at`
 
 func scanMessage(scanner interface{ Scan(...any) error }) (mailMessageRecord, error) {
 	var m mailMessageRecord
 	var batchID, providerID sql.NullInt64
 	var idem, senderID, senderName, tmplCode, rcptName, fromName, htmlBody, plainText, inlineJSON, provName, fromAddr, errMsg sql.NullString
-	var nextAt, sentAt sql.NullTime
+	var nextAt, scheduledAt, sentAt sql.NullTime
 	err := scanner.Scan(
 		&m.ID, &batchID, &idem, &m.SourceApp, &senderID, &senderName, &tmplCode,
 		&m.RecipientEmail, &rcptName, &fromName, &m.Subject, &htmlBody, &plainText, &inlineJSON,
 		&m.Status, &m.Priority, &providerID, &provName, &fromAddr, &m.Attempts, &m.MaxAttempts, &nextAt,
-		&errMsg, &m.CreatedAt, &sentAt, &m.UpdatedAt,
+		&errMsg, &scheduledAt, &m.CreatedAt, &sentAt, &m.UpdatedAt,
 	)
 	if err != nil {
 		return mailMessageRecord{}, err
@@ -1013,6 +1079,7 @@ func scanMessage(scanner interface{ Scan(...any) error }) (mailMessageRecord, er
 	m.FromAddress = fromAddr.String
 	m.NextAttemptAt = toTimePtr(nextAt)
 	m.ErrorMessage = errMsg.String
+	m.ScheduledAt = toTimePtr(scheduledAt)
 	m.SentAt = toTimePtr(sentAt)
 	return m, nil
 }
@@ -1041,14 +1108,14 @@ func (s *mysqlStore) InsertMessage(ctx context.Context, m mailMessageRecord) (ma
 		(batch_id, idempotency_key, source_app, sender_user_id, sender_user_name, template_code,
 		 recipient_email, recipient_name, from_name, subject, html_body, plain_text, inline_images_json,
 		 status, priority, provider_id, provider_name, from_address, attempts, max_attempts, next_attempt_at,
-		 error_message, created_at, sent_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 error_message, scheduled_at, created_at, sent_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		nullableInt64(m.BatchID), nullableStr(m.IdempotencyKey), m.SourceApp, nullableStr(m.SenderUserID),
 		nullableStr(m.SenderUserName), nullableStr(m.TemplateCode), m.RecipientEmail, nullableStr(m.RecipientName),
 		nullableStr(m.FromName), m.Subject, nullableStr(m.HTMLBody), nullableStr(m.PlainText),
 		nullableStr(m.InlineImagesJSON), m.Status, m.Priority, nullableInt64(m.ProviderID),
 		nullableStr(m.ProviderName), nullableStr(m.FromAddress), m.Attempts, m.MaxAttempts,
-		nullableTime(m.NextAttemptAt), nullableStr(m.ErrorMessage), m.CreatedAt, nullableTime(m.SentAt), m.UpdatedAt,
+		nullableTime(m.NextAttemptAt), nullableStr(m.ErrorMessage), nullableTime(m.ScheduledAt), m.CreatedAt, nullableTime(m.SentAt), m.UpdatedAt,
 	)
 	if err != nil {
 		if isMySQLDuplicate(err) {
@@ -1791,8 +1858,11 @@ func (m *memoryStore) CreateBatch(_ context.Context, b composeBatchRecord) (comp
 	defer m.mu.Unlock()
 	b.ID = m.nextBatchID
 	m.nextBatchID++
-	b.Status = batchStatusRunning
 	b.CreatedAt = time.Now()
+	b.Status = batchStatusRunning
+	if b.ScheduledAt != nil && b.ScheduledAt.After(b.CreatedAt) {
+		b.Status = batchStatusScheduled
+	}
 	m.batches[b.ID] = b
 	return b, nil
 }
@@ -1839,7 +1909,7 @@ func (m *memoryStore) RefreshBatchProgress(_ context.Context, batchID int64) (co
 	if !ok {
 		return composeBatchRecord{}, errNotFound
 	}
-	total, sent, failed, pending := 0, 0, 0, 0
+	total, sent, failed, canceled, pending := 0, 0, 0, 0, 0
 	for _, msg := range m.messages {
 		if msg.BatchID != nil && *msg.BatchID == batchID {
 			total++
@@ -1848,20 +1918,22 @@ func (m *memoryStore) RefreshBatchProgress(_ context.Context, batchID int64) (co
 				sent++
 			case msgStatusFailed:
 				failed++
+			case msgStatusCanceled:
+				canceled++
 			default:
 				pending++
 			}
 		}
 	}
+	now := time.Now()
 	b.TotalCount = total
 	b.SentCount = sent
 	b.FailedCount = failed
+	b.CanceledCount = canceled
+	b.Status = deriveBatchStatus(sent, failed, canceled, pending, b.ScheduledAt, now)
 	if pending == 0 {
-		b.Status = batchStatusCompleted
-		now := time.Now()
 		b.FinishedAt = &now
 	} else {
-		b.Status = batchStatusRunning
 		b.FinishedAt = nil
 	}
 	m.batches[batchID] = b
