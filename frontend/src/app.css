@@ -184,6 +184,13 @@ dialog::backdrop { background: #181e2b80; }
   padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: white;
 }
 .oss-file-meta { display: grid; gap: 2px; min-width: 0; flex: 1; }
+
+/* Scheduled sending */
+.schedule-box {
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px;
+  background: #fafbfd; display: grid; gap: 8px;
+}
+.schedule-box .toolbar-input[type="datetime-local"] { width: auto; min-width: 0; max-width: 100%; }
 .oss-file-meta strong { font-size: .88rem; overflow-wrap: anywhere; }
 .oss-history summary { font-size: .84rem; font-weight: 600; color: var(--accent); user-select: none; }
 

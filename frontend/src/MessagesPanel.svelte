@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte'
-  import { api, date } from './api.js'
+  import { api, date, messageStatusClass, isAwaitingSchedule } from './api.js'
 
   let { session, onExpired } = $props()
 
@@ -60,6 +60,25 @@
     }
   }
 
+  async function cancelMessage(m) {
+    if (busy) return
+    const when = isAwaitingSchedule(m) ? `原定 ${date(m.scheduledAt)} 发送的` : '排队中的'
+    if (!confirm(`确定取消${when}邮件 #${m.id}（收件人 ${m.recipientEmail}）吗？`)) return
+    busy = true
+    error = ''
+    feedback = ''
+    try {
+      await api(`/api/v1/messages/${m.id}/cancel`, { method: 'POST' })
+      feedback = `邮件 #${m.id} 已取消发送`
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+    } finally {
+      busy = false
+      await reload(page)
+    }
+  }
+
   let totalPages = $derived(Math.max(1, Math.ceil(total / pageSize)))
 </script>
 
@@ -77,8 +96,9 @@
         <option value="">全部状态</option>
         <option value="SENT">SENT（已送达）</option>
         <option value="FAILED">FAILED（失败）</option>
-        <option value="PENDING">PENDING（排队中）</option>
+        <option value="PENDING">PENDING（排队中/定时待发）</option>
         <option value="SENDING">SENDING（发送中）</option>
+        <option value="CANCELED">CANCELED（已取消）</option>
       </select>
       {#if session.capabilities.admin}
         <select class="toolbar-input" style="min-width:120px" bind:value={sourceApp} onchange={applyFilter}>
@@ -104,7 +124,8 @@
       <div class="row-content">
         <div class="row-title">
           <strong>#{m.id} {m.subject}</strong>
-          <span class={'status ' + (m.status === 'SENT' ? 'ok' : m.status === 'FAILED' ? 'err' : 'info')}>{m.status}</span>
+          <span class={'status ' + messageStatusClass(m.status)}>{m.status}</span>
+          {#if isAwaitingSchedule(m)}<span class="status info">定时 {date(m.scheduledAt)}</span>{/if}
           <span class="status">{m.sourceApp}</span>
           {#if m.templateCode}<code>{m.templateCode}</code>{/if}
         </div>
@@ -113,15 +134,20 @@
           {#if m.providerName}<span>发信服务商：{m.providerName}（{m.fromAddress || '—'}）</span>{/if}
           {#if m.senderUserName}<span>操作人：{m.senderUserName}</span>{/if}
           <span>创建：{date(m.createdAt)}</span>
+          {#if m.scheduledAt && !isAwaitingSchedule(m)}<span>计划发送：{date(m.scheduledAt)}</span>{/if}
           {#if m.sentAt}<span>送达：{date(m.sentAt)}</span>{/if}
         </div>
         {#if m.errorMessage}
-          <div class="metadata" style="color:#8e2537">失败原因：{m.errorMessage}</div>
+          <div class="metadata" style="color:#8e2537">{m.status === 'CANCELED' ? '取消说明' : '失败原因'}：{m.errorMessage}</div>
         {/if}
       </div>
       {#if m.status === 'FAILED'}
         <div class="actions">
           <button class="button compact" disabled={busy} onclick={() => retryMessage(m)}>重发</button>
+        </div>
+      {:else if m.status === 'PENDING'}
+        <div class="actions">
+          <button class="button compact destructive" disabled={busy} onclick={() => cancelMessage(m)}>取消发送</button>
         </div>
       {/if}
     </div>

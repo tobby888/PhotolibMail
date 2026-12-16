@@ -1,6 +1,6 @@
 <script>
   import { onMount, onDestroy } from 'svelte'
-  import { api, date } from './api.js'
+  import { api, date, toBeijingInput, fromBeijingInput, messageStatusClass, isAwaitingSchedule } from './api.js'
   import RichTextEditor from './RichTextEditor.svelte'
   import ExcelImportBox from './ExcelImportBox.svelte'
 
@@ -45,6 +45,36 @@
   let previewHtml = $state('')
   let previewSubject = $state('')
   let previewLoading = $state(false)
+
+  // Scheduled sending: the server stores the batch and delivers it at this
+  // time (Beijing time); the browser does not need to stay open.
+  const SCHEDULE_MIN_LEAD_MS = 60 * 1000
+  const SCHEDULE_MAX_AHEAD_MS = 30 * 24 * 3600 * 1000
+  let scheduleEnabled = $state(false)
+  let scheduleAt = $state('') // "YYYY-MM-DDTHH:mm", Beijing time
+  let scheduleDate = $derived(scheduleEnabled ? fromBeijingInput(scheduleAt) : null)
+
+  function roundUpTo5Min(ms) {
+    const step = 5 * 60 * 1000
+    return Math.ceil(ms / step) * step
+  }
+  function tomorrowAt(hhmm) {
+    const day = toBeijingInput(new Date(Date.now() + 24 * 3600 * 1000)).slice(0, 10)
+    return `${day}T${hhmm}`
+  }
+  function toggleSchedule() {
+    if (scheduleEnabled && !scheduleAt) {
+      scheduleAt = toBeijingInput(new Date(roundUpTo5Min(Date.now() + 3600 * 1000)))
+    }
+  }
+  function scheduleError() {
+    if (!scheduleEnabled) return ''
+    if (!scheduleDate) return '请选择定时发送的时间'
+    const delta = scheduleDate.getTime() - Date.now()
+    if (delta < SCHEDULE_MIN_LEAD_MS) return '定时发送时间需晚于当前时间至少 1 分钟'
+    if (delta > SCHEDULE_MAX_AHEAD_MS) return '定时发送时间最多只能设置在 30 天以内'
+    return ''
+  }
 
   let batches = $state([])
   let activeBatchDetail = $state(null)
@@ -197,8 +227,8 @@
     window.addEventListener('beforeunload', onBeforeUnload)
     void loadInitial()
     pollTimer = setInterval(() => {
-      const hasRunning = batches.some(b => b.status === 'RUNNING') || activeBatchDetail?.batch?.status === 'RUNNING'
-      if (hasRunning) void refreshBatches()
+      const active = b => b && (b.status === 'RUNNING' || (b.status === 'SCHEDULED' && new Date(b.scheduledAt).getTime() - Date.now() < 60 * 1000))
+      if (batches.some(active) || active(activeBatchDetail?.batch)) void refreshBatches()
     }, 3000)
   })
 
@@ -691,6 +721,8 @@
     recipientFilter = ''
     previewHtml = ''
     previewSubject = ''
+    scheduleEnabled = false
+    scheduleAt = ''
     currentDraftId = null
     currentDraftSavedAt = null
     savedSnapshot = emptySnapshot()
@@ -787,7 +819,16 @@
     const attTip = attachedFiles.length
       ? `（包含 ${attachedFiles.length} 个 OSS 限时附件，有效期 ${attachmentSetting?.ttlLabel || '由管理员配置'}）`
       : ''
-    if (!confirm(`确定向 ${selected.length} 位收件人独立发送这封邮件吗？${attTip}（每人收到独立邮件，不会互相泄露邮箱）`)) return
+    const schedErr = scheduleError()
+    if (schedErr) {
+      error = schedErr
+      return
+    }
+    const scheduled = scheduleEnabled ? scheduleDate : null
+    const question = scheduled
+      ? `确定将这封邮件定时于 ${date(scheduled)}（北京时间）发送给 ${selected.length} 位收件人吗？${attTip}\n到时由服务器自动投递，提交后关闭页面也不影响；发送前可在「批次记录」中取消。`
+      : `确定向 ${selected.length} 位收件人独立发送这封邮件吗？${attTip}（每人收到独立邮件，不会互相泄露邮箱）`
+    if (!confirm(question)) return
     busy = true
     error = ''
     feedback = ''
@@ -801,9 +842,12 @@
           wrapLayout,
           recipients: selected.map(r => ({ email: r.email, name: r.name || '' })),
           attachmentIds: attachedFiles.map(item => item.attachment.id),
+          scheduledAt: scheduled ? scheduled.toISOString() : '',
         },
       })
-      feedback = `已创建发信批次 #${batch.id}（共 ${batch.totalCount} 位收件人），正在后台按发信服务商策略逐一投递`
+      feedback = batch.scheduledAt
+        ? `已创建定时发信批次 #${batch.id}（共 ${batch.totalCount} 位收件人），将于 ${date(batch.scheduledAt)} 由服务器自动发送，发送前可在下方批次记录中取消`
+        : `已创建发信批次 #${batch.id}（共 ${batch.totalCount} 位收件人），正在后台按发信服务商策略逐一投递`
       const sentDraftId = currentDraftId
       resetCompose()
       if (sentDraftId) {
@@ -848,6 +892,44 @@
     } finally {
       busy = false
     }
+  }
+
+  async function cancelBatch(b) {
+    const question = b.status === 'SCHEDULED'
+      ? `确定取消定时发信批次 #${b.id}「${b.subject}」吗？原定 ${date(b.scheduledAt)} 发送的邮件将不再发出。`
+      : `确定停止发信批次 #${b.id} 中尚未发出的邮件吗？正在投递和已送达的邮件不受影响。`
+    if (!confirm(question)) return
+    busy = true
+    error = ''
+    try {
+      const res = await api(`/api/v1/compose/batches/${b.id}/cancel`, { method: 'POST' })
+      feedback = `已取消批次 #${b.id} 中 ${res.canceled} 封尚未发送的邮件`
+      await refreshBatches()
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      else error = err.message
+      await refreshBatches()
+    } finally {
+      busy = false
+    }
+  }
+
+  function batchStatusLabel(b) {
+    switch (b.status) {
+      case 'SCHEDULED': return '定时待发'
+      case 'RUNNING': return '发送中'
+      case 'CANCELED': return '已取消'
+      default:
+        if (b.failedCount > 0) return '已完成（部分失败）'
+        if (b.canceledCount > 0) return '已完成（部分取消）'
+        return '全部送达'
+    }
+  }
+
+  function batchStatusClass(b) {
+    if (b.status === 'CANCELED') return 'warn'
+    if (b.status !== 'COMPLETED') return 'info'
+    return b.failedCount > 0 || b.canceledCount > 0 ? 'warn' : 'ok'
   }
 </script>
 
@@ -1173,6 +1255,44 @@
         {/if}
       </div>
 
+      <div class="schedule-box">
+        <div class="toolbar" style="justify-content:space-between">
+          <label class="checkbox-inline">
+            <input type="checkbox" bind:checked={scheduleEnabled} onchange={toggleSchedule} />
+            <strong style="font-size:.88rem">定时发送</strong>
+          </label>
+          {#if scheduleEnabled}
+            <div class="actions">
+              <button type="button" class="button compact" onclick={() => scheduleAt = toBeijingInput(new Date(roundUpTo5Min(Date.now() + 3600 * 1000)))}>1 小时后</button>
+              <button type="button" class="button compact" onclick={() => scheduleAt = tomorrowAt('09:00')}>明天 09:00</button>
+              <button type="button" class="button compact" onclick={() => scheduleAt = tomorrowAt('14:00')}>明天 14:00</button>
+            </div>
+          {/if}
+        </div>
+        {#if scheduleEnabled}
+          <div class="toolbar">
+            <input
+              type="datetime-local"
+              class="toolbar-input"
+              bind:value={scheduleAt}
+              step="60"
+              aria-label="计划发送时间（北京时间）"
+            />
+            <span class="form-hint">北京时间{scheduleDate && !scheduleError() ? ` · 将于 ${date(scheduleDate)} 发送` : ''}</span>
+          </div>
+          {#if scheduleAt && scheduleError()}
+            <span class="form-hint" style="color:#8e2537">{scheduleError()}</span>
+          {/if}
+          <span class="form-hint">
+            邮件在提交时生成并保存在服务器，到点由服务器自动投递，提交后关闭页面或电脑都不影响；发送前可在「批次记录」中取消。最多可提前 30 天。
+            {#if attachedFiles.length}附件下载链接将从计划发送时间起计算有效期（{attachmentSetting?.ttlLabel || '由管理员配置'}）。{/if}
+            {#if format === 'html' && /<(img|a)\b/i.test(body)}正文中直接插入的 OSS 图片/链接按插入时签发，请确认其有效期覆盖计划发送时间。{/if}
+          </span>
+        {:else}
+          <span class="form-hint">勾选后可指定发送时间，由服务器按时自动发送。</span>
+        {/if}
+      </div>
+
       <div class="actions">
         <button type="button" class="button" disabled={previewLoading} onclick={runPreview}>
           {previewLoading ? '生成预览中…' : '预览最终效果'}
@@ -1190,7 +1310,7 @@
           <button type="button" class="button" disabled={savingDraft || !draftsEnabled || !hasDraftableContent} onclick={() => saveDraft({ asNew: true })}>另存为新草稿</button>
         {/if}
         <button type="submit" class="button primary" disabled={busy || !session.configured}>
-          {busy ? '提交中…' : `发送邮件（${selected.length} 人）`}
+          {busy ? '提交中…' : scheduleEnabled ? `定时发送（${selected.length} 人）` : `发送邮件（${selected.length} 人）`}
         </button>
       </div>
       {#if !draftsEnabled && attachmentSetting}
@@ -1274,19 +1394,21 @@
       <div class="row-content">
         <div class="row-title">
           <strong>#{b.id} {b.subject}</strong>
-          <span class={'status ' + (b.status === 'COMPLETED' ? (b.failedCount > 0 ? 'warn' : 'ok') : 'info')}>
-            {b.status === 'RUNNING' ? '发送中' : b.failedCount > 0 ? '已完成（部分失败）' : '全部送达'}
-          </span>
-          <span class="status">成功 {b.sentCount} / {b.totalCount}{b.failedCount ? ` · 失败 ${b.failedCount}` : ''}</span>
+          <span class={'status ' + batchStatusClass(b)}>{batchStatusLabel(b)}</span>
+          <span class="status">成功 {b.sentCount} / {b.totalCount}{b.failedCount ? ` · 失败 ${b.failedCount}` : ''}{b.canceledCount ? ` · 已取消 ${b.canceledCount}` : ''}</span>
         </div>
         <div class="metadata">
           <span>发起人：{b.senderUserName}</span>
           <span>创建时间：{date(b.createdAt)}</span>
+          {#if b.scheduledAt}<span>计划发送：{date(b.scheduledAt)}</span>{/if}
           {#if b.finishedAt}<span>完成时间：{date(b.finishedAt)}</span>{/if}
         </div>
       </div>
       <div class="actions">
         <button class="button compact" onclick={() => openBatchDetail(b)}>查看明细</button>
+        {#if b.status === 'SCHEDULED' || b.status === 'RUNNING'}
+          <button class="button compact destructive" disabled={busy} onclick={() => cancelBatch(b)}>{b.status === 'SCHEDULED' ? '取消定时发送' : '停止未发送'}</button>
+        {/if}
         {#if b.failedCount > 0}
           <button class="button compact primary" disabled={busy} onclick={() => retryBatch(b.id)}>重发失败项</button>
         {/if}
@@ -1298,14 +1420,17 @@
 <dialog bind:this={detailDialog}>
   {#if activeBatchDetail}
     <h2>批次 #{activeBatchDetail.batch.id} 投递明细</h2>
-    <p class="muted" style="margin-top:4px">{activeBatchDetail.batch.subject}（成功 {activeBatchDetail.batch.sentCount} / 共 {activeBatchDetail.batch.totalCount}）</p>
+    <p class="muted" style="margin-top:4px">
+      {activeBatchDetail.batch.subject}（成功 {activeBatchDetail.batch.sentCount} / 共 {activeBatchDetail.batch.totalCount}{activeBatchDetail.batch.canceledCount ? `，已取消 ${activeBatchDetail.batch.canceledCount}` : ''}）
+      {#if activeBatchDetail.batch.scheduledAt}<br />计划发送：{date(activeBatchDetail.batch.scheduledAt)}{/if}
+    </p>
     <div style="max-height:380px;overflow-y:auto;margin-top:14px;border:1px solid var(--line);border-radius:8px">
       {#each activeBatchDetail.messages as m (m.id)}
         <div class="row" style="padding:10px 14px">
           <div class="row-content">
             <div class="row-title">
               <strong>{m.recipientName ? `${m.recipientName} <${m.recipientEmail}>` : m.recipientEmail}</strong>
-              <span class={'status ' + (m.status === 'SENT' ? 'ok' : m.status === 'FAILED' ? 'err' : 'info')}>{m.status}</span>
+              <span class={'status ' + messageStatusClass(m.status)}>{isAwaitingSchedule(m) ? 'SCHEDULED' : m.status}</span>
             </div>
             <div class="metadata">
               {#if m.providerName}<span>渠道：{m.providerName}</span>{/if}
@@ -1317,6 +1442,11 @@
       {/each}
     </div>
     <div class="dialog-actions">
+      {#if activeBatchDetail.batch.status === 'SCHEDULED' || activeBatchDetail.batch.status === 'RUNNING'}
+        <button type="button" class="button destructive" disabled={busy} onclick={() => cancelBatch(activeBatchDetail.batch)}>
+          {activeBatchDetail.batch.status === 'SCHEDULED' ? '取消定时发送' : '停止未发送'}
+        </button>
+      {/if}
       {#if activeBatchDetail.batch.failedCount > 0}
         <button type="button" class="button primary" disabled={busy} onclick={() => retryBatch(activeBatchDetail.batch.id)}>重发全部失败</button>
       {/if}

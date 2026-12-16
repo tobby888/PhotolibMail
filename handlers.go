@@ -210,7 +210,8 @@ func (s *mailService) handleAppSendStatus(w http.ResponseWriter, r *http.Request
 }
 
 type sendAPIRequest struct {
-	Mode           string            `json:"mode"` // "sync" (default) or "async"
+	Mode           string            `json:"mode"` // "sync" (default) or "async"; "async" is implied by scheduledAt
+	ScheduledAt    string            `json:"scheduledAt"`
 	IdempotencyKey string            `json:"idempotencyKey"`
 	Priority       int               `json:"priority"`
 	To             string            `json:"to"`
@@ -234,11 +235,25 @@ func (s *mailService) handleAppSend(w http.ResponseWriter, r *http.Request, clie
 		return
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	wantsSchedule := strings.TrimSpace(req.ScheduledAt) != ""
 	if mode == "" {
 		mode = "sync"
+		if wantsSchedule {
+			mode = "async"
+		}
 	}
 	if mode != "sync" && mode != "async" {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "mode 必须是 sync 或 async")
+		return
+	}
+	if wantsSchedule && mode != "async" {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "定时发送（scheduledAt）仅支持 async 模式")
+		return
+	}
+	// A due or past scheduledAt means "send now"; a future one parks the mail in the queue.
+	scheduledAt, err := resolveSchedule(req.ScheduledAt, time.Now(), true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
 		return
 	}
 	to := strings.TrimSpace(req.To)
@@ -373,6 +388,10 @@ func (s *mailService) handleAppSend(w http.ResponseWriter, r *http.Request, clie
 			return
 		}
 		now := time.Now()
+		nextAttempt := now
+		if scheduledAt != nil {
+			nextAttempt = *scheduledAt
+		}
 		inserted, err := s.store.InsertMessage(r.Context(), mailMessageRecord{
 			IdempotencyKey:   idemKey,
 			SourceApp:        client.Code,
@@ -387,7 +406,8 @@ func (s *mailService) handleAppSend(w http.ResponseWriter, r *http.Request, clie
 			Status:           msgStatusPending,
 			Priority:         priority,
 			MaxAttempts:      3,
-			NextAttemptAt:    &now,
+			NextAttemptAt:    &nextAttempt,
+			ScheduledAt:      scheduledAt,
 		})
 		if errors.Is(err, errDuplicateKey) && idemKey != "" {
 			if existing, found, _ := s.store.FindMessageByIdempotencyKey(r.Context(), idemKey); found {
@@ -407,10 +427,14 @@ func (s *mailService) handleAppSend(w http.ResponseWriter, r *http.Request, clie
 			return
 		}
 		s.worker.wake()
-		writeOK(w, map[string]any{
+		resp := map[string]any{
 			"id":     strconv.FormatInt(inserted.ID, 10),
 			"status": inserted.Status,
-		})
+		}
+		if scheduledAt != nil {
+			resp["scheduledAt"] = *scheduledAt
+		}
+		writeOK(w, resp)
 		return
 	}
 
@@ -675,7 +699,7 @@ func (s *mailService) handleComposePreview(w http.ResponseWriter, r *http.Reques
 	}
 	bodyHTML := prepareCustomBodyHTML(req.Body, req.Format)
 	if len(req.AttachmentIDs) > 0 {
-		signedLinks, status, code, msg := s.resolveComposeAttachments(r.Context(), user, req.AttachmentIDs, false)
+		signedLinks, status, code, msg := s.resolveComposeAttachments(r.Context(), user, req.AttachmentIDs, false, time.Time{})
 		if status != 0 {
 			writeError(w, status, code, msg)
 			return
@@ -687,7 +711,7 @@ func (s *mailService) handleComposePreview(w http.ResponseWriter, r *http.Reques
 	if rcptName == "" {
 		rcptName = "示例收件人"
 	}
-	rendered, err := s.renderCustomMail(r.Context(), subject, bodyHTML, wrap, rcptName, user.DisplayName, renderTargetPreview)
+	rendered, err := s.renderCustomMail(r.Context(), subject, bodyHTML, wrap, rcptName, user.DisplayName, time.Now(), renderTargetPreview)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
 		return
@@ -710,10 +734,21 @@ func (s *mailService) handleComposeSend(w http.ResponseWriter, r *http.Request, 
 		WrapLayout    *bool              `json:"wrapLayout"`
 		Recipients    []composeRecipient `json:"recipients"`
 		AttachmentIDs []int64            `json:"attachmentIds"`
+		ScheduledAt   string             `json:"scheduledAt"` // optional; empty = send now
 	}
 	if err := readJSONLimited(w, r, &req, 2<<20); err != nil {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "请求内容无法解析")
 		return
+	}
+	now := time.Now()
+	scheduledAt, err := resolveSchedule(req.ScheduledAt, now, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
+		return
+	}
+	sendAt := now
+	if scheduledAt != nil {
+		sendAt = *scheduledAt
 	}
 	subject := strings.TrimSpace(lineBreakPattern.ReplaceAllString(req.Subject, " "))
 	if subject == "" {
@@ -730,7 +765,7 @@ func (s *mailService) handleComposeSend(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if len(req.AttachmentIDs) > 0 {
-		signedLinks, status, code, msg := s.resolveComposeAttachments(r.Context(), user, req.AttachmentIDs, true)
+		signedLinks, status, code, msg := s.resolveComposeAttachments(r.Context(), user, req.AttachmentIDs, true, sendAt)
 		if status != 0 {
 			writeError(w, status, code, msg)
 			return
@@ -755,6 +790,7 @@ func (s *mailService) handleComposeSend(w http.ResponseWriter, r *http.Request, 
 		BodyHTML:       bodyHTML,
 		WrapLayout:     wrap,
 		TotalCount:     len(recipients),
+		ScheduledAt:    scheduledAt,
 	})
 	if err != nil {
 		s.logger.Error("创建自定义发信批次失败", "error", err)
@@ -763,10 +799,9 @@ func (s *mailService) handleComposeSend(w http.ResponseWriter, r *http.Request, 
 	}
 
 	brand := s.branding.current(r.Context())
-	now := time.Now()
 	bid := batch.ID
 	for _, rcpt := range recipients {
-		rendered, err := s.renderCustomMail(r.Context(), subject, bodyHTML, wrap, rcpt.Name, user.DisplayName, renderTargetEmail)
+		rendered, err := s.renderCustomMail(r.Context(), subject, bodyHTML, wrap, rcpt.Name, user.DisplayName, sendAt, renderTargetEmail)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
 			return
@@ -788,7 +823,8 @@ func (s *mailService) handleComposeSend(w http.ResponseWriter, r *http.Request, 
 			Status:           msgStatusPending,
 			Priority:         4,
 			MaxAttempts:      2,
-			NextAttemptAt:    &now,
+			NextAttemptAt:    &sendAt,
+			ScheduledAt:      scheduledAt,
 		})
 		if err != nil {
 			s.logger.Error("写入自定义群发任务失败", "batchId", bid, "email", rcpt.Email, "error", err)
@@ -799,7 +835,7 @@ func (s *mailService) handleComposeSend(w http.ResponseWriter, r *http.Request, 
 	writeOK(w, batch)
 }
 
-func (s *mailService) renderCustomMail(ctx context.Context, subject, bodyHTML string, wrap bool, rcptName, senderName, target string) (renderedMail, error) {
+func (s *mailService) renderCustomMail(ctx context.Context, subject, bodyHTML string, wrap bool, rcptName, senderName string, sentAt time.Time, target string) (renderedMail, error) {
 	brand := s.branding.current(ctx)
 	if !wrap {
 		plain := htmlToPlainText(bodyHTML)
@@ -817,7 +853,7 @@ func (s *mailService) renderCustomMail(ctx context.Context, subject, bodyHTML st
 		"title":         subject,
 		"recipientName": rcptName,
 		"senderName":    senderName,
-		"sentAt":        time.Now().Format("2006-01-02 15:04"),
+		"sentAt":        sentAt.In(scheduleLocation).Format("2006-01-02 15:04"),
 		"bodyHtml":      bodyHTML,
 	}
 	return renderByDefinition(def, layoutHTML, tmpl.Subject, tmpl.HTML, values, brand, s.cfg.siteBaseURL, target)
@@ -2233,7 +2269,10 @@ func (s *mailService) handleDeleteAttachment(w http.ResponseWriter, r *http.Requ
 	writeOK(w, nil)
 }
 
-func (s *mailService) resolveComposeAttachments(ctx context.Context, user sessionUser, rawIDs []int64, forSend bool) ([]signedAttachmentLink, int, string, string) {
+// resolveComposeAttachments signs download links for the given attachments.
+// For a scheduled send (sendAt in the future) the link lifetime is extended by
+// the scheduling delay so recipients still get the full configured TTL.
+func (s *mailService) resolveComposeAttachments(ctx context.Context, user sessionUser, rawIDs []int64, forSend bool, sendAt time.Time) ([]signedAttachmentLink, int, string, string) {
 	uniqueIDs := make([]int64, 0, len(rawIDs))
 	seen := make(map[int64]bool, len(rawIDs))
 	for _, id := range rawIDs {
@@ -2262,6 +2301,16 @@ func (s *mailService) resolveComposeAttachments(ctx context.Context, user sessio
 		return nil, http.StatusInternalServerError, "INTERNAL_ERROR", "读取附件有效期设置失败"
 	}
 	ttl := time.Duration(setting.TTLMinutes) * time.Minute
+	signTTL := ttl
+	if delay := time.Until(sendAt); forSend && delay > 0 {
+		signTTL = ttl + delay
+		if maxTTL := time.Duration(s.storage.MaxTTLMinutes()) * time.Minute; s.storage.Enabled() && signTTL > maxTTL {
+			latest := time.Now().Add(maxTTL - ttl)
+			return nil, http.StatusBadRequest, "VALIDATION_ERROR", fmt.Sprintf(
+				"附件下载链接需在发送后保持 %s 有效，而存储服务签名最长 %s，因此带附件的定时发送最晚只能设在 %s（北京时间）之前；请提前发送时间，或请管理员缩短附件有效期",
+				formatAttachmentTTL(setting.TTLMinutes), formatAttachmentTTL(s.storage.MaxTTLMinutes()), formatScheduleTime(latest))
+		}
+	}
 	links := make([]signedAttachmentLink, 0, len(uniqueIDs))
 	for _, id := range uniqueIDs {
 		rec, ok := byID[id]
@@ -2274,7 +2323,7 @@ func (s *mailService) resolveComposeAttachments(ctx context.Context, user sessio
 		var downloadURL string
 		var expiresAt time.Time
 		if s.storage.Enabled() {
-			downloadURL, expiresAt, err = s.storage.SignDownload(ctx, rec.ObjectKey, rec.FileName, ttl)
+			downloadURL, expiresAt, err = s.storage.SignDownload(ctx, rec.ObjectKey, rec.FileName, signTTL)
 			if err != nil {
 				s.logger.Error("签发邮件附件链接失败", "id", rec.ID, "error", err)
 				return nil, http.StatusBadGateway, "OSS_SIGN_FAILED", "签发附件下载链接失败：" + err.Error()
