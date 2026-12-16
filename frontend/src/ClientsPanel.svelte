@@ -133,11 +133,12 @@
   <div class="panel-heading">
     <div>
       <h2>接入应用与发信令牌（API Token）</h2>
-      <p class="muted">为 PhotoLib、Deplyt 等业务服务签发独立调用凭证，统一调用 <code>POST /api/v1/send</code> 与模板渲染接口。</p>
+      <p class="muted">为 PhotoLib、Deplyt、PhotolibIdp 等业务服务签发独立调用凭证，统一调用 <code>POST /api/v1/send</code> 与模板渲染接口。</p>
     </div>
     <div class="actions">
       <button class="button compact" onclick={() => openCreate({ name: 'PhotoLib', code: 'photolib', desc: '摄影部图片工作站（清算单、统计导出、工时邮件）', templates: ['photolib.*'] })}>+ 快速添加 PhotoLib</button>
       <button class="button compact" onclick={() => openCreate({ name: 'Deplyt', code: 'deplyt', desc: '自动化部署与版本切换通知', templates: ['deplyt.*'] })}>+ 快速添加 Deplyt</button>
+      <button class="button compact" onclick={() => openCreate({ name: 'PhotolibIdp', code: 'photolib-idp', desc: '统一认证中心（注册邮箱验证码、找回密码链接）', templates: ['idp.*'] })}>+ 快速添加 PhotolibIdp</button>
       <button class="button primary" onclick={() => openCreate(null)}>+ 新建接入应用</button>
     </div>
   </div>

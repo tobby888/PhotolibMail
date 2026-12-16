@@ -105,6 +105,7 @@
           <option value="">全部来源</option>
           <option value="photolib">photolib</option>
           <option value="deplyt">deplyt</option>
+          <option value="photolib-idp">photolib-idp</option>
           <option value="console">console（人工）</option>
         </select>
       {/if}

@@ -158,7 +158,7 @@
   <div class="panel-heading">
     <div>
       <h2>统一邮件模板中心</h2>
-      <p class="muted">集中管理公共版式及 PhotoLib、Deplyt、自定义消息的全部模板。各服务调用统一发信接口时自动套用此处的生效模板。</p>
+      <p class="muted">集中管理公共版式及 PhotoLib、Deplyt、PhotolibIdp、自定义消息的全部模板。各服务调用统一发信接口时自动套用此处的生效模板。</p>
     </div>
   </div>
   <div class="tabs-bar">

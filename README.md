@@ -5,7 +5,7 @@ PhotolibMail 是 PhotoLib 生态的统一邮件发信、多发信服务商调度
 - **技术栈**：Go 1.26 + Svelte 5 + Vite 8 + MySQL 8，前端编译产物直接嵌入单一可执行文件（`CGO_ENABLED=0`）。
 - **零冗余权限系统**：登录鉴权与角色权限完全委托给 [PhotolibIdp](https://github.com/tobby888/PhotolibIdp)（`mail.compose` / `mail.templates` / `mail.admin`，系统管理员默认拥有全部权限）。
 - **动态多发信服务商**：支持在控制台动态增删改最多 20 个 SMTP 服务商、拖拽/上下调整优先级顺序、AES-256-GCM 密码加密、`from_address` 与登录名分离、默认 `Reply-To` / `Cc`、单服务商每分钟限频与自动顺延（Failover），并支持 `.env` 兜底。
-- **全生态模板中心**：统一托管公共邮件版式（`SHARED_LAYOUT`）及 PhotoLib（工时申报/审核通过/清算单/统计导出）、Deplyt（部署成功/版本切换成功）、自定义消息的全部模板；业务方发信时只需传 `templateCode` + 变量即可自动套用当前生效模板与 PhotoLib 品牌图标。
+- **全生态模板中心**：统一托管公共邮件版式（`SHARED_LAYOUT`）及 PhotoLib（工时申报/审核通过/清算单/统计导出）、Deplyt（部署成功/版本切换成功）、PhotolibIdp（注册邮箱验证码/找回密码链接）、自定义消息的全部模板；业务方发信时只需传 `templateCode` + 变量即可自动套用当前生效模板与 PhotoLib 品牌图标。
 - **自定义消息发信（富文本 + OSS 限时附件）**：管理员与获授权的部长可通过四种方式添加收件人：勾选 PhotolibIdp 成员、从个人通讯录选择、导入 Excel/CSV（自动识别「姓名」「邮箱」列）或手动输入外部邮箱，并可在发送前逐个编辑、移除已选收件人；每位用户拥有仅自己可见的通讯录，支持手动添加与 Excel 批量导入。撰写中的邮件可随时保存为草稿（Ctrl+S），草稿内容以 JSON 形式存放在阿里云私有 OSS（`<附件前缀>/drafts/`），MySQL 仅保存索引，发送成功后自动删除对应草稿。使用可视化富文本编辑器排版正文（带服务端 XSS 清洗）、上传文件/图片到阿里云私有 OSS 并签发带有效期的下载链接（有效期与单文件上限由管理员统一管控），预览并逐人独立群发自定义邮件，实时查看进度与失败重发。
 - **服务端定时发送**：撰写自定义邮件时可勾选「定时发送」并选择北京时间（最多提前 30 天）。邮件在提交时即渲染并写入 MySQL 队列（`PENDING` + `next_attempt_at = scheduled_at`），到点由服务端后台 worker 自动投递，不依赖浏览器或客户端在线，服务重启后仍会继续发送（停机期间到点的邮件在启动后立即补发）。发送前可在「批次记录」中整批取消，或在发信流水中逐封取消；带 OSS 附件的定时邮件，其下载链接有效期从计划发送时间起算。
 
@@ -74,7 +74,16 @@ curl -fsS http://127.0.0.1:8092/healthz
    - 勾选允许登录的部长账号并为其分配 `mail.compose` 权限（系统管理员自动拥有全部权限）。
 2. 将 `IDP_CLIENT_ID` 与 `IDP_CLIENT_SECRET` 写入 `/opt/photolib-mail/.env`。
 
-### 2. Caddy 反向代理示范
+### 2. 为 PhotolibIdp 签发发信令牌（注册验证码与找回密码）
+
+PhotolibIdp 通过本服务发送注册邮箱验证码（`idp.register.verification`）与找回密码链接（`idp.password.reset`）：
+
+1. 在控制台「接入应用」点击「快速添加 PhotolibIdp」（应用标识 `photolib-idp`，允许模板 `idp.*`），复制签发的 API Token。
+2. 写入 PhotolibIdp 的 `.env`：`IDP_MAIL_URL=http://127.0.0.1:8092`、`IDP_MAIL_TOKEN='签发的令牌'`。
+
+PhotolibIdp 以同步模式并携带 `storeContent: false` 调用，发信流水只记录收件人、主题与状态，验证码与重置链接不落库（这类邮件在流水中也无法「重发」，需由用户在认证中心重新获取）。
+
+### 3. Caddy 反向代理示范
 
 业务服务（PhotoLib、Deplyt）同机直接访问 `http://127.0.0.1:8092`，无需绕公网；仅控制台通过 Caddy 暴露 HTTPS（自动签发与续期证书）：
 
