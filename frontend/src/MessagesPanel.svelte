@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { ChevronLeft, ChevronRight, MailSearch, RefreshCw, Search } from '@lucide/svelte'
   import { api, date, messageStatusLabels, messageStatusClass, isAwaitingSchedule } from './api.js'
+  import QuantumLoader from './QuantumLoader.svelte'
 
   let { session, onExpired } = $props()
 
@@ -13,7 +14,8 @@
   let sourceApp = $state('')
   let keyword = $state('')
   let loading = $state(true)
-  let busy = $state(false)
+  let busyId = $state(null)
+  let busy = $derived(busyId !== null)
   let error = $state('')
   let feedback = $state('')
 
@@ -46,7 +48,7 @@
 
   async function retryMessage(m) {
     if (busy) return
-    busy = true
+    busyId = m.id
     error = ''
     feedback = ''
     try {
@@ -57,7 +59,7 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      busyId = null
     }
   }
 
@@ -65,7 +67,7 @@
     if (busy) return
     const when = isAwaitingSchedule(m) ? `原定 ${date(m.scheduledAt)} 发送的` : '排队中的'
     if (!confirm(`确定取消${when}邮件 #${m.id}（收件人 ${m.recipientEmail}）吗？`)) return
-    busy = true
+    busyId = m.id
     error = ''
     feedback = ''
     try {
@@ -75,7 +77,7 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      busyId = null
       await reload(page)
     }
   }
@@ -89,7 +91,9 @@
     <p>{session.capabilities.admin ? '所有应用和用户的发信记录' : '我的发信记录'} · 共 {total} 封</p>
   </div>
   <div class="actions">
-    <button class="button" onclick={() => reload()} disabled={loading}><RefreshCw size={16} />刷新</button>
+    <button class="button" onclick={() => reload()} disabled={loading}>
+      <QuantumLoader busy={loading && items.length > 0 && !busy} label="正在更新发信记录"><RefreshCw size={16} />刷新</QuantumLoader>
+    </button>
   </div>
 </header>
 
@@ -120,7 +124,7 @@
   </form>
 
   {#if loading && !items.length}
-    <p class="empty">正在查询发信记录…</p>
+    <p class="empty"><QuantumLoader label="正在查询发信记录" /></p>
   {:else if !items.length}
     <p class="empty"><MailSearch size={27} /><span>{status || sourceApp || keyword.trim() ? '没有符合条件的发信记录' : '暂无发信记录'}</span></p>
   {/if}
@@ -154,11 +158,15 @@
       </div>
       {#if m.status === 'FAILED'}
         <div class="actions">
-          <button class="button compact" disabled={busy} onclick={() => retryMessage(m)}>重发</button>
+          <button class="button compact" disabled={busy} onclick={() => retryMessage(m)}>
+            <QuantumLoader busy={busyId === m.id} label="正在重发邮件">重发</QuantumLoader>
+          </button>
         </div>
       {:else if m.status === 'PENDING'}
         <div class="actions">
-          <button class="button compact destructive" disabled={busy} onclick={() => cancelMessage(m)}>取消发送</button>
+          <button class="button compact destructive" disabled={busy} onclick={() => cancelMessage(m)}>
+            <QuantumLoader busy={busyId === m.id} label="正在取消发送">取消发送</QuantumLoader>
+          </button>
         </div>
       {/if}
     </div>

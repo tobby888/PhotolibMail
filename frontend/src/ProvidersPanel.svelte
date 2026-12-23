@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { ArrowDown, ArrowUp, Plus, Server } from '@lucide/svelte'
   import { api, date } from './api.js'
+  import QuantumLoader from './QuantumLoader.svelte'
 
   let { session, onChanged, onExpired } = $props()
 
@@ -9,7 +10,8 @@
   let envFallback = $state(null)
   let encrypting = $state(true)
   let loading = $state(true)
-  let busy = $state(false)
+  let pendingAction = $state('')
+  let busy = $derived(Boolean(pendingAction))
   let error = $state('')
   let feedback = $state('')
 
@@ -89,7 +91,7 @@
   async function saveProvider(event) {
     event.preventDefault()
     if (busy) return
-    busy = true
+    pendingAction = 'save'
     dialogError = ''
     error = ''
     feedback = ''
@@ -125,7 +127,7 @@
       else if (dialog.open) dialogError = err.message
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
@@ -135,7 +137,7 @@
     const copy = [...providers]
     const [item] = copy.splice(index, 1)
     copy.splice(target, 0, item)
-    busy = true
+    pendingAction = `${delta < 0 ? 'up' : 'down'}:${item.id}`
     error = ''
     try {
       providers = await api('/api/v1/providers/order', {
@@ -148,12 +150,12 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
   async function toggleEnabled(p) {
-    busy = true
+    pendingAction = `toggle:${p.id}`
     error = ''
     try {
       await api(`/api/v1/providers/${p.id}`, {
@@ -181,13 +183,13 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
   async function removeProvider(p) {
     if (busy || !confirm(`确定删除发信服务商「${p.name}」吗？`)) return
-    busy = true
+    pendingAction = `remove:${p.id}`
     error = ''
     try {
       await api(`/api/v1/providers/${p.id}`, { method: 'DELETE' })
@@ -198,7 +200,7 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
@@ -212,7 +214,7 @@
   async function runTest(event) {
     event.preventDefault()
     if (busy || !testingProvider) return
-    busy = true
+    pendingAction = 'test'
     dialogError = ''
     error = ''
     feedback = ''
@@ -229,7 +231,7 @@
       else if (testDialog.open) dialogError = err.message
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 </script>
@@ -252,7 +254,7 @@
 
 <section class="panel">
   {#if loading && !providers.length}
-    <p class="empty">正在读取发信服务商配置…</p>
+    <p class="empty"><QuantumLoader label="正在读取发信服务商配置" /></p>
   {:else if !providers.length}
     <p class="empty"><Server size={27} /><span>尚未在控制台添加 SMTP 发信服务商</span></p>
   {/if}
@@ -282,12 +284,20 @@
         </div>
       </div>
       <div class="actions">
-        <button class="button compact" title="上移" aria-label={`上移 ${p.name}`} disabled={busy || idx === 0} onclick={() => move(idx, -1)}><ArrowUp size={15} /></button>
-        <button class="button compact" title="下移" aria-label={`下移 ${p.name}`} disabled={busy || idx === providers.length - 1} onclick={() => move(idx, 1)}><ArrowDown size={15} /></button>
+        <button class="button compact" title="上移" aria-label={`上移 ${p.name}`} disabled={busy || idx === 0} onclick={() => move(idx, -1)}>
+          <QuantumLoader busy={pendingAction === `up:${p.id}`} label="正在上移"><ArrowUp size={15} /></QuantumLoader>
+        </button>
+        <button class="button compact" title="下移" aria-label={`下移 ${p.name}`} disabled={busy || idx === providers.length - 1} onclick={() => move(idx, 1)}>
+          <QuantumLoader busy={pendingAction === `down:${p.id}`} label="正在下移"><ArrowDown size={15} /></QuantumLoader>
+        </button>
         <button class="button compact" disabled={busy} onclick={() => openTest(p)}>测试</button>
-        <button class="button compact" disabled={busy} onclick={() => toggleEnabled(p)}>{p.enabled ? '停用' : '启用'}</button>
+        <button class="button compact" disabled={busy} onclick={() => toggleEnabled(p)}>
+          <QuantumLoader busy={pendingAction === `toggle:${p.id}`} label={p.enabled ? '正在停用' : '正在启用'}>{p.enabled ? '停用' : '启用'}</QuantumLoader>
+        </button>
         <button class="button compact" disabled={busy} onclick={() => openEdit(p)}>编辑</button>
-        <button class="button compact destructive" disabled={busy} onclick={() => removeProvider(p)}>删除</button>
+        <button class="button compact destructive" disabled={busy} onclick={() => removeProvider(p)}>
+          <QuantumLoader busy={pendingAction === `remove:${p.id}`} label="正在删除发信服务商">删除</QuantumLoader>
+        </button>
       </div>
     </div>
   {/each}
@@ -346,7 +356,9 @@
     </div>
     <div class="dialog-actions">
       <button type="button" class="button" onclick={() => dialog.close()}>取消</button>
-      <button type="submit" class="button primary" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+      <button type="submit" class="button primary" disabled={busy}>
+        <QuantumLoader busy={pendingAction === 'save'} label="保存中">保存</QuantumLoader>
+      </button>
     </div>
   </form>
 </dialog>
@@ -362,7 +374,9 @@
       </div>
       <div class="dialog-actions">
         <button type="button" class="button" onclick={() => testDialog.close()}>取消</button>
-        <button type="submit" class="button primary" disabled={busy}>{busy ? '发送中…' : '立即发送测试信'}</button>
+        <button type="submit" class="button primary" disabled={busy}>
+          <QuantumLoader busy={pendingAction === 'test'} label="发送中">立即发送测试信</QuantumLoader>
+        </button>
       </div>
     </form>
   {/if}

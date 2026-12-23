@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { Link2, Paperclip, RefreshCw } from '@lucide/svelte'
   import { api, date } from './api.js'
+  import QuantumLoader from './QuantumLoader.svelte'
 
   let { onChanged, onExpired } = $props()
 
@@ -9,7 +10,7 @@
   let attachments = $state([])
   let loading = $state(true)
   let saving = $state(false)
-  let busyId = $state(null)
+  let operations = $state({})
   let error = $state('')
   let feedback = $state('')
 
@@ -96,7 +97,7 @@
   }
 
   async function copyResignedLink(item) {
-    busyId = item.id
+    operations[item.id] = 'sign'
     error = ''
     feedback = ''
     try {
@@ -112,13 +113,13 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busyId = null
+      delete operations[item.id]
     }
   }
 
   async function deleteAttachment(item) {
     if (!confirm(`确定删除文件「${item.fileName}」吗？该操作会同步从阿里云 OSS 删除对象，已发出的历史下载链接将立即失效。`)) return
-    busyId = item.id
+    operations[item.id] = 'delete'
     error = ''
     feedback = ''
     try {
@@ -129,7 +130,7 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busyId = null
+      delete operations[item.id]
     }
   }
 </script>
@@ -140,7 +141,9 @@
     <p>统一设置 OSS 附件的大小上限和下载链接有效期。</p>
   </div>
   <div class="actions">
-    <button class="button" onclick={loadAll} disabled={loading || saving}><RefreshCw size={16} />刷新</button>
+    <button class="button" onclick={loadAll} disabled={loading || saving}>
+      <QuantumLoader busy={loading && !!setting} label="正在刷新附件设置"><RefreshCw size={16} />刷新</QuantumLoader>
+    </button>
   </div>
 </header>
 
@@ -158,7 +161,7 @@
   </div>
 
   {#if loading && !setting}
-    <p class="empty">正在读取 OSS 附件配置…</p>
+    <p class="empty"><QuantumLoader label="正在读取附件配置和文件" /></p>
   {:else if setting}
     <form class="panel-body form-stack" onsubmit={saveSetting}>
       {#if !setting.ossEnabled}
@@ -229,14 +232,14 @@
           {/if}
         </span>
         <button type="submit" class="button primary" disabled={saving || loading}>
-          {saving ? '保存中…' : '保存设置'}
+          <QuantumLoader busy={saving} label="正在保存设置">保存设置</QuantumLoader>
         </button>
       </div>
     </form>
   {/if}
 </section>
 
-<section class="panel">
+<section class="panel" hidden={loading && !setting}>
   <div class="panel-heading">
     <div>
       <h2>最近上传的附件</h2>
@@ -245,7 +248,7 @@
     <span class="status">{attachments.length} 个文件</span>
   </div>
   {#if !attachments.length}
-    <p class="empty"><Paperclip size={27} /><span>{loading ? '正在读取附件…' : '还没有上传附件'}</span></p>
+    <p class="empty"><Paperclip size={27} /><span>还没有上传附件</span></p>
   {/if}
   {#each attachments as item (item.id)}
     <div class="row">
@@ -270,19 +273,19 @@
           <button
             type="button"
             class="button compact"
-            disabled={busyId === item.id}
+            disabled={!!operations[item.id]}
             onclick={() => copyResignedLink(item)}
           >
-            <Link2 size={15} />重签并复制链接
+            <QuantumLoader busy={operations[item.id] === 'sign'} label="正在签发链接"><Link2 size={15} />重签并复制链接</QuantumLoader>
           </button>
         {/if}
         <button
           type="button"
           class="button compact destructive"
-          disabled={busyId === item.id}
+          disabled={!!operations[item.id]}
           onclick={() => deleteAttachment(item)}
         >
-          删除
+          <QuantumLoader busy={operations[item.id] === 'delete'} label="正在删除附件">删除</QuantumLoader>
         </button>
       </div>
     </div>

@@ -1,12 +1,14 @@
 <script>
   import { FileSpreadsheet } from '@lucide/svelte'
   import { api } from './api.js'
+  import QuantumLoader from './QuantumLoader.svelte'
 
   // onConfirm(list, { saveToContacts }) receives [{ name, email }] the user kept checked.
   let { confirmLabel = '添加选中项', showSaveOption = false, onConfirm, onExpired } = $props()
 
   let inputEl = $state(null)
   let parsing = $state(false)
+  let confirming = $state(false)
   let error = $state('')
   let result = $state(null)
   let fileName = $state('')
@@ -16,7 +18,7 @@
   let checkedCount = $derived(rows.filter(r => r.checked).length)
 
   async function handleFile(file) {
-    if (!file) return
+    if (!file || parsing || confirming) return
     error = ''
     result = null
     rows = []
@@ -58,9 +60,14 @@
 
   async function confirm() {
     const list = rows.filter(r => r.checked).map(r => ({ name: r.name.trim(), email: r.email.trim() }))
-    if (!list.length) return
-    const ok = await onConfirm?.(list, { saveToContacts })
-    if (ok !== false) reset()
+    if (!list.length || confirming) return
+    confirming = true
+    try {
+      const ok = await onConfirm?.(list, { saveToContacts })
+      if (ok !== false) reset()
+    } finally {
+      confirming = false
+    }
   }
 
   function reset() {
@@ -80,9 +87,8 @@
     ondrop={onDrop}
   >
     <div class="toolbar" style:justify-content="center">
-      <button type="button" class="button compact" disabled={parsing} onclick={() => inputEl?.click()}>
-        <FileSpreadsheet size={16} />
-        {parsing ? '解析中…' : '选择 Excel / CSV 文件'}
+      <button type="button" class="button compact" disabled={parsing || confirming} onclick={() => inputEl?.click()}>
+        <QuantumLoader busy={parsing} label="正在解析表格"><FileSpreadsheet size={16} />选择 Excel / CSV 文件</QuantumLoader>
       </button>
       <span>或将文件拖放到此处</span>
     </div>
@@ -134,8 +140,10 @@
         {/if}
       </div>
       <div class="toolbar">
-        <button type="button" class="button compact" onclick={reset}>取消</button>
-        <button type="button" class="button compact primary" disabled={!checkedCount} onclick={confirm}>{confirmLabel}（{checkedCount}）</button>
+        <button type="button" class="button compact" disabled={confirming} onclick={reset}>取消</button>
+        <button type="button" class="button compact primary" disabled={!checkedCount || confirming} onclick={confirm}>
+          <QuantumLoader busy={confirming} label="正在导入联系人">{confirmLabel}（{checkedCount}）</QuantumLoader>
+        </button>
       </div>
     </div>
   {/if}

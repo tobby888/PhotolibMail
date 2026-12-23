@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte'
   import { api } from './api.js'
+  import PageTransition from './PageTransition.svelte'
   import Login from './Login.svelte'
   import ConsoleShell from './ConsoleShell.svelte'
   import ComposePanel from './ComposePanel.svelte'
@@ -15,6 +16,7 @@
   let loading = $state(true)
   let loginError = $state('')
   let composer = $state()
+  let pageTransition
 
   async function loadSession() {
     try {
@@ -33,6 +35,7 @@
     } else if (hash.includes('error=failed')) {
       loginError = '单点登录未完成或已过期，请重新登录。'
     }
+    pageTransition.start()
     void loadSession()
   })
 
@@ -41,7 +44,8 @@
   }
 
   async function logout() {
-    if (!canLeave()) return
+    pageTransition.start()
+    loading = true
     try {
       await api('/api/v1/auth/logout', { method: 'POST' })
     } finally {
@@ -51,31 +55,34 @@
   }
 
   function handleExpired() {
+    pageTransition.start()
     loginError = '登录会话已过期或权限已变更，请重新登录。'
     session = null
   }
 </script>
 
-{#if !session?.authenticated}
-  <Login {loading} {loginError} />
-{:else}
-  <ConsoleShell {session} {canLeave} {logout}>
-    {#snippet children(activeTab)}
-      {#if activeTab === 'compose'}
-        <ComposePanel bind:this={composer} {session} onExpired={handleExpired} />
-      {:else if activeTab === 'contacts'}
-        <ContactsPanel onExpired={handleExpired} />
-      {:else if activeTab === 'messages'}
-        <MessagesPanel {session} onExpired={handleExpired} />
-      {:else if activeTab === 'templates'}
-        <TemplatesPanel {session} onExpired={handleExpired} />
-      {:else if activeTab === 'providers'}
-        <ProvidersPanel {session} onChanged={loadSession} onExpired={handleExpired} />
-      {:else if activeTab === 'attachments'}
-        <AttachmentSettingsPanel onChanged={loadSession} onExpired={handleExpired} />
-      {:else if activeTab === 'clients'}
-        <ClientsPanel onExpired={handleExpired} />
-      {/if}
-    {/snippet}
-  </ConsoleShell>
-{/if}
+<PageTransition bind:this={pageTransition} pending={loading} label="正在加载 PhotolibMail">
+  {#if session?.authenticated}
+    <ConsoleShell {session} {canLeave} {logout}>
+      {#snippet children(activeTab)}
+        {#if activeTab === 'compose'}
+          <ComposePanel bind:this={composer} {session} onExpired={handleExpired} />
+        {:else if activeTab === 'contacts'}
+          <ContactsPanel onExpired={handleExpired} />
+        {:else if activeTab === 'messages'}
+          <MessagesPanel {session} onExpired={handleExpired} />
+        {:else if activeTab === 'templates'}
+          <TemplatesPanel {session} onExpired={handleExpired} />
+        {:else if activeTab === 'providers'}
+          <ProvidersPanel {session} onChanged={loadSession} onExpired={handleExpired} />
+        {:else if activeTab === 'attachments'}
+          <AttachmentSettingsPanel onChanged={loadSession} onExpired={handleExpired} />
+        {:else if activeTab === 'clients'}
+          <ClientsPanel onExpired={handleExpired} />
+        {/if}
+      {/snippet}
+    </ConsoleShell>
+  {:else if !loading}
+    <Login {loginError} />
+  {/if}
+</PageTransition>

@@ -2,7 +2,7 @@
   import { ArrowRight } from '@lucide/svelte'
   import Butterfly from './Butterfly.svelte'
 
-  let { loading, loginError } = $props()
+  let { loginError } = $props()
 </script>
 
 <svelte:head><title>登录 · PhotolibMail</title></svelte:head>
@@ -12,14 +12,10 @@
     <div class="illustration" aria-hidden="true"><Butterfly /></div>
     <section>
       <h1>登录 PhotolibMail</h1>
-      {#if loading}
-        <p role="status" class="muted">正在检查登录状态…</p>
-      {:else}
-        {#if loginError}
-          <p class="notice danger" role="alert">{loginError}</p>
-        {/if}
-        <a class="button" href="/auth/login">前往单点登录 <ArrowRight size={17} /></a>
+      {#if loginError}
+        <p class="notice danger" role="alert">{loginError}</p>
       {/if}
+      <a class="button" href="/auth/login">前往单点登录 <ArrowRight size={17} /></a>
     </section>
   </div>
 </main>

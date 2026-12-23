@@ -2,12 +2,14 @@
   import { onMount } from 'svelte'
   import { Blocks, Plus } from '@lucide/svelte'
   import { api, date } from './api.js'
+  import QuantumLoader from './QuantumLoader.svelte'
 
   let { onExpired } = $props()
 
   let clients = $state([])
   let loading = $state(true)
-  let busy = $state(false)
+  let pendingAction = $state('')
+  let busy = $derived(Boolean(pendingAction))
   let error = $state('')
   let feedback = $state('')
   let issuedToken = $state(null)
@@ -67,7 +69,7 @@
   async function save(event) {
     event.preventDefault()
     if (busy) return
-    busy = true
+    pendingAction = 'save'
     dialogError = ''
     error = ''
     feedback = ''
@@ -93,13 +95,13 @@
       else if (dialog.open) dialogError = err.message
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
   async function rotate(c) {
     if (busy || !confirm(`确定重置「${c.name}」(${c.clientCode}) 的 API Token 吗？旧 Token 将立即失效。`)) return
-    busy = true
+    pendingAction = `rotate:${c.id}`
     error = ''
     try {
       const res = await api(`/api/v1/clients/${c.id}/rotate`, { method: 'POST' })
@@ -109,13 +111,13 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
   async function remove(c) {
     if (busy || !confirm(`确定删除接入应用「${c.name}」吗？`)) return
-    busy = true
+    pendingAction = `remove:${c.id}`
     error = ''
     try {
       await api(`/api/v1/clients/${c.id}`, { method: 'DELETE' })
@@ -125,7 +127,7 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 </script>
@@ -164,7 +166,7 @@
   </div>
 
   {#if loading && !clients.length}
-    <p class="empty">正在读取接入应用列表…</p>
+    <p class="empty"><QuantumLoader label="正在读取接入应用列表" /></p>
   {:else if !clients.length}
     <p class="empty"><Blocks size={27} /><span>还没有接入应用</span></p>
   {/if}
@@ -187,8 +189,12 @@
       </div>
       <div class="actions">
         <button class="button compact" disabled={busy} onclick={() => openEdit(c)}>配置</button>
-        <button class="button compact" disabled={busy} onclick={() => rotate(c)}>轮换令牌</button>
-        <button class="button compact destructive" disabled={busy} onclick={() => remove(c)}>删除</button>
+        <button class="button compact" disabled={busy} onclick={() => rotate(c)}>
+          <QuantumLoader busy={pendingAction === `rotate:${c.id}`} label="正在轮换令牌">轮换令牌</QuantumLoader>
+        </button>
+        <button class="button compact destructive" disabled={busy} onclick={() => remove(c)}>
+          <QuantumLoader busy={pendingAction === `remove:${c.id}`} label="正在删除接入应用">删除</QuantumLoader>
+        </button>
       </div>
     </div>
   {/each}
@@ -213,7 +219,9 @@
     </div>
     <div class="dialog-actions">
       <button type="button" class="button" onclick={() => dialog.close()}>取消</button>
-      <button type="submit" class="button primary" disabled={busy}>{editing ? '保存' : '创建并签发令牌'}</button>
+      <button type="submit" class="button primary" disabled={busy}>
+        <QuantumLoader busy={pendingAction === 'save'} label={editing ? '保存中' : '正在创建并签发令牌'}>{editing ? '保存' : '创建并签发令牌'}</QuantumLoader>
+      </button>
     </div>
   </form>
 </dialog>
