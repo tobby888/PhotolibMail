@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte'
+  import { BookUser, Plus, Search, Upload } from '@lucide/svelte'
   import { api, date } from './api.js'
   import ExcelImportBox from './ExcelImportBox.svelte'
 
@@ -8,8 +9,8 @@
   let contacts = $state([])
   let loading = $state(true)
   let search = $state('')
-  let newName = $state('')
-  let newEmail = $state('')
+  let contactDialog
+  let dialogError = $state('')
   let editingId = $state(null)
   let editName = $state('')
   let editEmail = $state('')
@@ -42,40 +43,34 @@
 
   onMount(load)
 
-  async function addContact(event) {
+  function startEdit(c) {
+    editingId = c?.id ?? null
+    editName = c?.name || ''
+    editEmail = c?.email || ''
+    dialogError = ''
+    contactDialog.showModal()
+  }
+
+  async function saveContact(event) {
     event.preventDefault()
+    if (busy) return
     busy = true
+    dialogError = ''
     error = ''
     feedback = ''
+    const creating = editingId === null
     try {
-      const c = await api('/api/v1/contacts', { method: 'POST', body: { name: newName, email: newEmail } })
-      contacts = [...contacts, c].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.email.localeCompare(b.email))
-      feedback = `已添加联系人 ${c.name || c.email}`
-      newName = ''
-      newEmail = ''
+      const c = await api(creating ? '/api/v1/contacts' : `/api/v1/contacts/${editingId}`, {
+        method: creating ? 'POST' : 'PUT',
+        body: { name: editName, email: editEmail },
+      })
+      contacts = (creating ? [...contacts, c] : contacts.map(x => x.id === c.id ? c : x))
+        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.email.localeCompare(b.email))
+      feedback = `已${creating ? '添加' : '更新'}联系人 ${c.name || c.email}`
+      contactDialog.close()
     } catch (err) {
-      handleErr(err)
-    } finally {
-      busy = false
-    }
-  }
-
-  function startEdit(c) {
-    editingId = c.id
-    editName = c.name
-    editEmail = c.email
-  }
-
-  async function saveEdit() {
-    busy = true
-    error = ''
-    try {
-      const c = await api(`/api/v1/contacts/${editingId}`, { method: 'PUT', body: { name: editName, email: editEmail } })
-      contacts = contacts.map(x => x.id === c.id ? c : x)
-      editingId = null
-      feedback = `已更新联系人 ${c.name || c.email}`
-    } catch (err) {
-      handleErr(err)
+      if (err.status === 401 || !contactDialog.open) handleErr(err)
+      else dialogError = err.message
     } finally {
       busy = false
     }
@@ -108,64 +103,79 @@
   }
 </script>
 
+<header class="page-heading">
+  <div>
+    <h1>通讯录</h1>
+    <p>这里的联系人仅你可见，写信时可以直接选择。</p>
+  </div>
+  <div class="actions">
+    <button class="button" aria-expanded={showImport} onclick={() => showImport = !showImport}>
+      <Upload size={16} />{showImport ? '收起导入' : '从 Excel 导入'}
+    </button>
+    <button class="button primary" disabled={busy || loading} onclick={() => startEdit()}><Plus size={16} />添加联系人</button>
+  </div>
+</header>
+
 {#if error}<p class="notice danger" role="alert">{error}</p>{/if}
 {#if feedback}<p class="notice success" role="status">{feedback}</p>{/if}
 
+{#if showImport}
+  <div class="panel panel-body">
+    <ExcelImportBox confirmLabel="保存到通讯录" onConfirm={importContacts} {onExpired} />
+  </div>
+{/if}
+
 <section class="panel">
   <div class="panel-heading">
-    <div>
-      <h2>我的通讯录</h2>
-      <p class="muted">保存常用的外部收件人（仅自己可见），撰写邮件时可在收件人栏直接选择。</p>
+    <div class="contact-search">
+      <Search size={16} />
+      <input type="search" class="toolbar-input" bind:value={search} placeholder="搜索姓名或邮箱" aria-label="搜索通讯录" />
     </div>
-    <button type="button" class="button compact" onclick={() => showImport = !showImport}>
-      {showImport ? '收起导入' : '从 Excel 导入'}
-    </button>
-  </div>
-  <div class="panel-body form-stack">
-    {#if showImport}
-      <ExcelImportBox confirmLabel="保存到通讯录" onConfirm={importContacts} {onExpired} />
-    {/if}
-    <form class="toolbar" onsubmit={addContact}>
-      <input class="toolbar-input" style="flex:1" bind:value={newName} maxlength="100" placeholder="姓名（可选）" aria-label="姓名" />
-      <input class="toolbar-input" style="flex:2" type="email" bind:value={newEmail} required placeholder="邮箱地址" aria-label="邮箱地址" />
-      <button type="submit" class="button primary" disabled={busy || !newEmail.trim()}>添加联系人</button>
-    </form>
-  </div>
-  <div class="tabs-bar">
-    <input class="toolbar-input" style="flex:1" bind:value={search} placeholder="搜索姓名或邮箱…" aria-label="搜索通讯录" />
-    <span class="status">{filtered.length} / {contacts.length} 位</span>
+    <span class="muted">{search.trim() ? `${filtered.length} / ${contacts.length} 位` : `共 ${contacts.length} 位联系人`}</span>
   </div>
   {#if loading}
     <p class="empty">正在加载通讯录…</p>
   {:else if !contacts.length}
-    <p class="empty">通讯录为空。可在上方手动添加，或从 Excel 批量导入。</p>
+    <p class="empty"><BookUser size={27} /><span>还没有联系人，可手动添加或从表格导入。</span></p>
   {:else if !filtered.length}
     <p class="empty">没有匹配的联系人。</p>
   {/if}
   {#each filtered as c (c.id)}
-    <div class="row">
-      {#if editingId === c.id}
-        <div class="toolbar" style="flex:1">
-          <input class="toolbar-input" style="flex:1" bind:value={editName} maxlength="100" placeholder="姓名" aria-label="姓名" />
-          <input class="toolbar-input" style="flex:2" type="email" bind:value={editEmail} placeholder="邮箱" aria-label="邮箱" />
+    <div class="row contact">
+      <div class="row-content">
+        <div class="row-title">
+          <strong>{c.name || c.email}</strong>
+          {#if c.name}<span class="muted">{c.email}</span>{/if}
         </div>
-        <div class="actions">
-          <button type="button" class="button compact primary" disabled={busy || !editEmail.trim()} onclick={saveEdit}>保存</button>
-          <button type="button" class="button compact" onclick={() => editingId = null}>取消</button>
-        </div>
-      {:else}
-        <div class="row-content">
-          <div class="row-title">
-            <strong>{c.name || '（未填写姓名）'}</strong>
-            <span class="muted">{c.email}</span>
-          </div>
-          <div class="metadata"><span>更新于 {date(c.updatedAt)}</span></div>
-        </div>
-        <div class="actions">
-          <button type="button" class="button compact" onclick={() => startEdit(c)}>编辑</button>
-          <button type="button" class="button compact destructive" onclick={() => remove(c)}>删除</button>
-        </div>
-      {/if}
+        <div class="metadata">更新于 {date(c.updatedAt)}</div>
+      </div>
+      <div class="actions">
+        <button class="button compact" disabled={busy} onclick={() => startEdit(c)}>编辑</button>
+        <button class="button compact destructive" disabled={busy} onclick={() => remove(c)}>删除</button>
+      </div>
     </div>
   {/each}
 </section>
+
+<dialog bind:this={contactDialog} aria-labelledby="contact-title">
+  <form onsubmit={saveContact}>
+    <h2 id="contact-title">{editingId === null ? '添加联系人' : '编辑联系人'}</h2>
+    {#if dialogError}<p class="notice danger" role="alert">{dialogError}</p>{/if}
+    <div class="form-stack">
+      <label>姓名（可选）<input bind:value={editName} maxlength="100" autocomplete="off" /></label>
+      <label>邮箱地址<input type="email" bind:value={editEmail} required placeholder="name@example.com" autocomplete="off" /></label>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="button" onclick={() => contactDialog.close()}>取消</button>
+      <button type="submit" class="button primary" disabled={busy || !editEmail.trim()}>{busy ? '保存中…' : '保存'}</button>
+    </div>
+  </form>
+</dialog>
+
+<style>
+  .contact-search { display: flex; align-items: center; position: relative; color: var(--muted); flex: 1; min-width: 140px; max-width: 420px; }
+  .contact-search :global(svg) { position: absolute; left: 12px; pointer-events: none; }
+  .contact-search input { width: 100%; min-width: 0; padding-left: 36px; color: var(--ink); }
+  .contact .row-content { flex-basis: 170px; }
+  dialog { max-width: min(440px, calc(100% - 32px)); }
+</style>

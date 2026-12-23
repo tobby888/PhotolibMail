@@ -1,4 +1,5 @@
 <script>
+  import { FileSpreadsheet } from '@lucide/svelte'
   import { api } from './api.js'
 
   // onConfirm(list, { saveToContacts }) receives [{ name, email }] the user kept checked.
@@ -78,19 +79,20 @@
     ondragover={(e) => e.preventDefault()}
     ondrop={onDrop}
   >
-    <div class="toolbar" style="justify-content:center">
+    <div class="toolbar" style:justify-content="center">
       <button type="button" class="button compact" disabled={parsing} onclick={() => inputEl?.click()}>
+        <FileSpreadsheet size={16} />
         {parsing ? '解析中…' : '选择 Excel / CSV 文件'}
       </button>
       <span>或将文件拖放到此处</span>
     </div>
-    <div class="form-hint" style="margin-top:6px">
-      自动识别表头中的「姓名」「邮箱 / Email」列（找不到表头时按内容识别邮箱列）；支持 .xlsx 与 .csv，单元格内多个邮箱可用分号分隔。
+    <div class="form-hint" style:margin-top="6px">
+      文件上限 5 MB。自动识别姓名和邮箱列，同一格内的多个邮箱用分号分隔。
     </div>
   </div>
-  <input type="file" accept=".xlsx,.xlsm,.csv,.txt" style="display:none" bind:this={inputEl} onchange={onChange} />
+  <input type="file" accept=".xlsx,.xlsm,.csv,.txt" hidden bind:this={inputEl} onchange={onChange} />
 
-  {#if error}<p class="form-hint" style="color:#8e2537">{error}</p>{/if}
+  {#if error}<p class="form-hint" style:color="var(--danger)" role="alert">{error}</p>{/if}
 
   {#if result && rows.length}
     <div class="import-summary">
