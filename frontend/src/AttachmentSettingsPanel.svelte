@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte'
+  import { Link2, Paperclip, RefreshCw } from '@lucide/svelte'
   import { api, date } from './api.js'
 
   let { onChanged, onExpired } = $props()
@@ -133,113 +134,118 @@
   }
 </script>
 
+<header class="page-heading">
+  <div>
+    <h1>附件设置</h1>
+    <p>统一设置 OSS 附件的大小上限和下载链接有效期。</p>
+  </div>
+  <div class="actions">
+    <button class="button" onclick={loadAll} disabled={loading || saving}><RefreshCw size={16} />刷新</button>
+  </div>
+</header>
+
 {#if error}<p class="notice danger" role="alert">{error}</p>{/if}
 {#if feedback}<p class="notice success" role="status">{feedback}</p>{/if}
 
 <section class="panel">
   <div class="panel-heading">
-    <div>
-      <h2>OSS 附件与下载链接有效期设置</h2>
-      <p class="muted">所有通过自定义发信上传到阿里云私有 OSS 的文件均签发限时下载链接，有效期与单文件上限统一由系统管理员掌控。</p>
-    </div>
-    <button type="button" class="button compact" onclick={loadAll} disabled={loading}>刷新</button>
+    <h2>上传与下载</h2>
+    {#if setting}
+      <span class={'status ' + (setting.ossEnabled ? 'ok' : 'warn')}>
+        {setting.ossEnabled ? '私有 OSS 已启用' : 'OSS 未配置'}
+      </span>
+    {/if}
   </div>
 
   {#if loading && !setting}
     <p class="empty">正在读取 OSS 附件配置…</p>
   {:else if setting}
-    <div class="panel-body form-stack">
-      <div class="toolbar">
-        <span class={'status ' + (setting.ossEnabled ? 'ok' : 'warn')}>
-          {setting.ossEnabled ? '阿里云 OSS 已启用（私有 Bucket）' : '尚未配置阿里云 OSS'}
-        </span>
-        {#if setting.ossEnabled}
-          <span class={'status ' + (setting.cdnEnabled ? 'info' : '')}>
-            {setting.cdnEnabled ? `CDN Type-A 鉴权（${setting.cdnDomain}）· 上限 30 天` : 'OSS V4 预签名直连 · 上限 7 天'}
-          </span>
-        {/if}
-        <span class="status info">当前生效有效期：{setting.ttlLabel}</span>
-        <span class="status">当前单文件上限：{setting.maxFileMb} MB</span>
-      </div>
-
+    <form class="panel-body form-stack" onsubmit={saveSetting}>
       {#if !setting.ossEnabled}
-        <p class="notice warning" style="margin:0">
-          当前服务端尚未配置 <code>OSS_BUCKET</code> / <code>OSS_REGION</code> 等环境变量，发信人暂无法上传文件。你仍可提前预设链接有效期，待在 <code>/opt/photolib-mail/.env</code> 中补齐 OSS 配置并重启服务后立即生效。
+        <p class="notice warning" style:margin="0">
+          上传暂不可用。可先保存设置，在服务端 <code>.env</code> 中补齐
+          <code>OSS_BUCKET</code>、<code>OSS_REGION</code> 等配置并重启服务后生效。
         </p>
       {/if}
 
-      <form class="form-stack" onsubmit={saveSetting}>
-        <div>
-          <strong style="font-size:.88rem;display:block;margin-bottom:8px">快速选择下载链接有效期</strong>
-          <div class="actions">
-            {#each availablePresets as p (p.minutes)}
-              <button
-                type="button"
-                class={'button compact ' + (Number(ttlMinutes) === p.minutes ? 'primary' : '')}
-                onclick={() => ttlMinutes = p.minutes}
-              >
-                {p.label}
-              </button>
-            {/each}
-          </div>
+      <div>
+        <div class="metadata current">
+          <span>当前有效期 {setting.ttlLabel} · 单文件上限 {setting.maxFileMb} MB</span>
+          {#if setting.ossEnabled}
+            <span>{setting.cdnEnabled ? `CDN Type-A 鉴权（${setting.cdnDomain}）` : 'OSS V4 预签名直连'}</span>
+          {/if}
         </div>
-
-        <div class="form-row-2">
-          <label>
-            自定义链接有效期（分钟）
-            <input
-              type="number"
-              min={setting.minTtlMinutes}
-              max={setting.maxTtlMinutes}
-              required
-              bind:value={ttlMinutes}
-            />
-            <span class="form-hint">
-              约等于 <strong>{formatTtlPreview(ttlMinutes)}</strong>（允许范围：{setting.minTtlMinutes} 分钟 ～ {formatTtlPreview(setting.maxTtlMinutes)}）
-            </span>
-          </label>
-
-          <label>
-            单文件上传上限（MB）
-            <input
-              type="number"
-              min={setting.minFileMb}
-              max={setting.maxAllowedFileMb}
-              required
-              bind:value={maxFileMb}
-            />
-            <span class="form-hint">
-              允许范围：{setting.minFileMb} ～ {setting.maxAllowedFileMb} MB（请确保 Caddy <code>request_body max_size</code> 大于该值）
-            </span>
-          </label>
+        <div class="actions" role="group" aria-label="快速选择下载链接有效期">
+          {#each availablePresets as p (p.minutes)}
+            <button
+              type="button"
+              class="button compact"
+              class:primary={Number(ttlMinutes) === p.minutes}
+              aria-pressed={Number(ttlMinutes) === p.minutes}
+              onclick={() => ttlMinutes = p.minutes}
+            >
+              {p.label}
+            </button>
+          {/each}
         </div>
+      </div>
 
-        <div class="toolbar" style="justify-content:space-between">
+      <div class="form-row-2">
+        <label>
+          下载链接有效期（分钟）
+          <input
+            type="number"
+            min={setting.minTtlMinutes}
+            max={setting.maxTtlMinutes}
+            required
+            bind:value={ttlMinutes}
+          />
           <span class="form-hint">
-            {#if setting.updatedAt}
-              上次修改：{setting.updatedByName || '管理员'} · {date(setting.updatedAt)}
-            {:else}
-              当前使用默认配置（24 小时 / {setting.maxFileMb} MB）
-            {/if}
+            {formatTtlPreview(ttlMinutes)} · 可设为 {setting.minTtlMinutes} 分钟至 {formatTtlPreview(setting.maxTtlMinutes)}
           </span>
-          <button type="submit" class="button primary" disabled={saving}>
-            {saving ? '保存中…' : '保存有效期设置'}
-          </button>
-        </div>
-      </form>
-    </div>
+        </label>
+
+        <label>
+          单文件上传上限（MB）
+          <input
+            type="number"
+            min={setting.minFileMb}
+            max={setting.maxAllowedFileMb}
+            required
+            bind:value={maxFileMb}
+          />
+          <span class="form-hint">
+            可设为 {setting.minFileMb}–{setting.maxAllowedFileMb} MB，须小于 Caddy 的 <code>request_body max_size</code>
+          </span>
+        </label>
+      </div>
+
+      <div class="toolbar save-row">
+        <span class="form-hint">
+          {#if setting.updatedAt}
+            上次修改：{setting.updatedByName || '管理员'} · {date(setting.updatedAt)}
+          {:else}
+            当前使用默认配置
+          {/if}
+        </span>
+        <button type="submit" class="button primary" disabled={saving || loading}>
+          {saving ? '保存中…' : '保存设置'}
+        </button>
+      </div>
+    </form>
   {/if}
 </section>
 
 <section class="panel">
   <div class="panel-heading">
     <div>
-      <h2>全部已上传 OSS 文件（{attachments.length}）</h2>
-      <p class="muted">删除操作会同步清除阿里云 OSS 中的对象；若收件人反馈链接已过期，可点击「重签并复制链接」按当前有效期重新签发。</p>
+      <h2>最近上传的附件</h2>
+      <p class="metadata">重签链接时使用当前有效期。删除附件会同时清除 OSS 中的文件。</p>
     </div>
+    <span class="status">{attachments.length} 个文件</span>
   </div>
   {#if !attachments.length}
-    <p class="empty">暂无已上传的 OSS 附件文件。</p>
+    <p class="empty"><Paperclip size={27} /><span>{loading ? '正在读取附件…' : '还没有上传附件'}</span></p>
   {/if}
   {#each attachments as item (item.id)}
     <div class="row">
@@ -267,7 +273,7 @@
             disabled={busyId === item.id}
             onclick={() => copyResignedLink(item)}
           >
-            重签并复制链接
+            <Link2 size={15} />重签并复制链接
           </button>
         {/if}
         <button
@@ -282,3 +288,8 @@
     </div>
   {/each}
 </section>
+
+<style>
+  .current { margin: 0 0 12px; }
+  .save-row { justify-content: space-between; border-top: 1px solid var(--line); padding-top: 16px; }
+</style>

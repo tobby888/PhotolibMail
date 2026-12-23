@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte'
+  import { CodeXml, Eye, RefreshCw, Send } from '@lucide/svelte'
   import { api, date } from './api.js'
 
   let { session, onExpired } = $props()
@@ -151,56 +152,75 @@
   }
 </script>
 
+<header class="page-heading">
+  <div>
+    <h1>模板中心</h1>
+    <p>编辑公共版式和各应用的邮件模板，保存后立即生效。</p>
+  </div>
+  {#if current}
+    <div class="actions">
+      <button type="button" class="button" disabled={previewing || busy} onclick={() => runPreview()}>
+        <RefreshCw size={16} />{previewing ? '预览中…' : '刷新预览'}
+      </button>
+      <button type="submit" form="template-form" class="button primary" disabled={busy}>
+        {busy ? '处理中…' : '保存模板'}
+      </button>
+    </div>
+  {/if}
+</header>
+
 {#if error}<p class="notice danger" role="alert">{error}</p>{/if}
 {#if feedback}<p class="notice success" role="status">{feedback}</p>{/if}
 
 <section class="panel">
-  <div class="panel-heading">
-    <div>
-      <h2>统一邮件模板中心</h2>
-      <p class="muted">集中管理公共版式及 PhotoLib、Deplyt、PhotolibIdp、自定义消息的全部模板。各服务调用统一发信接口时自动套用此处的生效模板。</p>
-    </div>
-  </div>
-  <div class="tabs-bar">
-    {#each templates as t (t.code)}
-      <button type="button" class={'tab-btn ' + (activeCode === t.code ? 'active' : '')} onclick={() => selectTemplate(t)}>
-        {t.name}{t.customized ? ' · 已自定义' : ''}
-      </button>
-    {/each}
-  </div>
-
   {#if loading && !current}
     <p class="empty">正在加载模板…</p>
   {:else if current}
-    <div class="panel-body">
-      <div class="metadata" style="margin-top:0;margin-bottom:14px">
-        <span>模板标识：<code>{current.code}</code></span>
-        <span class={'status ' + (current.customized ? 'info' : '')}>{current.customized ? `自定义版本 v${current.version}` : '使用内置默认模板'}</span>
-        {#if current.updatedAt}<span>上次修改：{current.updatedByName || '管理员'} · {date(current.updatedAt)}</span>{/if}
+    <div class="panel-heading">
+      <select class="toolbar-input" aria-label="选择邮件模板" value={activeCode} disabled={busy}
+        onchange={(e) => selectTemplate(templates[e.currentTarget.selectedIndex])}>
+        {#each templates as t (t.code)}
+          <option value={t.code}>{t.name}{t.customized ? ' · 已自定义' : ''}</option>
+        {/each}
+      </select>
+      <div class="actions">
+        <code>{current.code}</code>
+        <span class={'status ' + (current.customized ? 'info' : '')}>{current.customized ? `自定义 v${current.version}` : '内置模板'}</span>
+        {#if current.customized}
+          <button type="button" class="button compact destructive" disabled={busy} onclick={resetTemplate}>恢复默认</button>
+        {/if}
       </div>
-      <p class="muted" style="margin-bottom:14px">{current.description}</p>
+    </div>
+    <div class="panel-body">
+      <p class="muted">{current.description}</p>
+      {#if current.updatedAt}<p class="metadata">上次修改：{current.updatedByName || '管理员'} · {date(current.updatedAt)}</p>{/if}
 
       {#if previewWarnings.length}
         <div class="notice warning">
-          <strong>占位符校验提示：</strong>{previewWarnings.join('；')}
+          <strong>请检查占位符：</strong>{previewWarnings.join('；')}
         </div>
       {/if}
 
       <div class="split-grid">
-        <form class="form-stack" onsubmit={saveTemplate}>
+        <form id="template-form" class="form-stack" onsubmit={saveTemplate}>
+          <h2><CodeXml size={17} />模板编辑</h2>
           {#if !current.isLayout}
             <label>
-              邮件主题模板
+              邮件主题
               <input bind:value={subject} required maxlength="200" />
             </label>
           {/if}
           <label>
-            {current.isLayout ? '公共版式 HTML（必须且仅包含一个 {{content}} 占位符）' : '内容片段 HTML（推荐使用 <tr><td>…</td></tr> 表格行与行内样式）'}
-            <textarea class="editor-textarea" bind:value={html} required></textarea>
+            {current.isLayout ? '公共版式 HTML' : '正文 HTML'}
+            <textarea class="editor-textarea" bind:value={html} required spellcheck="false"></textarea>
+            <span class="form-hint">
+              {current.isLayout ? '必须且仅包含一个 {{content}} 占位符。' : '建议使用表格行 <tr><td>…</td></tr> 和行内样式。'}
+            </span>
           </label>
 
-          <div>
-            <span class="form-hint">可用模板变量（点击可追加到 HTML 末尾；带 * 为调用方必填参数）：</span>
+          <details>
+            <summary>可用变量（{current.variables?.length || 0}）</summary>
+            <span class="form-hint">点击变量追加到 HTML 末尾。带 * 的变量为调用方必填项。</span>
             <div class="var-table">
               {#each current.variables as v (v.name)}
                 <button type="button" class="var-tag" title={`${v.label}${v.isHtml ? '（HTML 片段）' : ''}`} onclick={() => insertVar(v.name)}>
@@ -208,34 +228,33 @@
                 </button>
               {/each}
             </div>
-          </div>
-
-          <div class="actions">
-            <button type="button" class="button" disabled={previewing} onclick={() => runPreview()}>
-              {previewing ? '预览渲染中…' : '刷新预览'}
-            </button>
-            <button type="submit" class="button primary" disabled={busy}>
-              {busy ? '保存中…' : '保存模板'}
-            </button>
-            {#if current.customized}
-              <button type="button" class="button destructive" disabled={busy} onclick={resetTemplate}>恢复默认</button>
-            {/if}
-          </div>
-
-          <div class="toolbar" style="padding-top:10px;border-top:1px solid var(--line)">
-            <input class="toolbar-input" style="flex:1" placeholder="测试收件邮箱（默认发给自己）" bind:value={testEmail} />
-            <button type="button" class="button" disabled={busy || !session.configured} onclick={sendTestMail}>发送示例测试信</button>
-          </div>
+          </details>
         </form>
 
-        <div>
-          <div class="metadata" style="margin-top:0;margin-bottom:8px">
-            <strong>实时预览</strong>
-            {#if previewSubject}<span>主题：{previewSubject}</span>{/if}
+        <div class="form-stack">
+          <h2><Eye size={17} />邮件预览</h2>
+          {#if previewSubject}<p class="muted">{previewSubject}</p>{/if}
+          <iframe title="邮件模板预览" class="preview-frame" sandbox="" srcdoc={previewHtml}></iframe>
+          <div class="toolbar">
+            <input class="toolbar-input" aria-label="测试收件邮箱" placeholder="测试收件邮箱（默认发给自己）" bind:value={testEmail} />
+            <button type="button" class="button" disabled={busy || !session.configured} onclick={sendTestMail}>
+              <Send size={15} />发送测试邮件
+            </button>
           </div>
-          <iframe title="模板实时预览" class="preview-frame" sandbox="" srcdoc={previewHtml}></iframe>
         </div>
       </div>
     </div>
+  {:else}
+    <p class="empty">暂无可用模板</p>
   {/if}
 </section>
+
+<style>
+  .panel-heading select { min-width: 0; max-width: 100%; font-weight: 500; }
+  .split-grid, .notice { margin-top: 18px; }
+  .form-stack { min-width: 0; }
+  h2 { display: flex; gap: 8px; align-items: center; font-size: 1rem; }
+  p { overflow-wrap: anywhere; }
+  summary { color: var(--ink); font-weight: 500; margin-bottom: 6px; }
+  .toolbar input { flex: 1 1 175px; min-width: 0; }
+</style>

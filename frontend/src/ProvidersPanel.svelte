@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte'
+  import { ArrowDown, ArrowUp, Plus, Server } from '@lucide/svelte'
   import { api, date } from './api.js'
 
   let { session, onChanged, onExpired } = $props()
@@ -14,6 +15,7 @@
 
   let dialog
   let testDialog
+  let dialogError = $state('')
   let editingId = $state(null)
   let form = $state(emptyForm())
   let testingProvider = $state(null)
@@ -58,12 +60,14 @@
   })
 
   function openCreate() {
+    dialogError = ''
     editingId = null
     form = emptyForm()
     dialog.showModal()
   }
 
   function openEdit(p) {
+    dialogError = ''
     editingId = p.id
     form = {
       name: p.name,
@@ -86,6 +90,7 @@
     event.preventDefault()
     if (busy) return
     busy = true
+    dialogError = ''
     error = ''
     feedback = ''
     try {
@@ -117,6 +122,7 @@
       onChanged?.()
     } catch (err) {
       if (err.status === 401) onExpired()
+      else if (dialog.open) dialogError = err.message
       else error = err.message
     } finally {
       busy = false
@@ -197,6 +203,7 @@
   }
 
   function openTest(p) {
+    dialogError = ''
     testingProvider = p
     testTarget = testTarget || session.user?.email || ''
     testDialog.showModal()
@@ -206,6 +213,7 @@
     event.preventDefault()
     if (busy || !testingProvider) return
     busy = true
+    dialogError = ''
     error = ''
     feedback = ''
     try {
@@ -218,12 +226,23 @@
       await reload()
     } catch (err) {
       if (err.status === 401) onExpired()
+      else if (testDialog.open) dialogError = err.message
       else error = err.message
     } finally {
       busy = false
     }
   }
 </script>
+
+<header class="page-heading">
+  <div>
+    <h1>发信服务商</h1>
+    <p>按优先级使用已启用的 SMTP 服务商。投递失败或限频时，自动尝试下一家。</p>
+  </div>
+  <div class="actions">
+    <button class="button primary" disabled={busy} onclick={openCreate}><Plus size={16} />添加发信服务商</button>
+  </div>
+</header>
 
 {#if !encrypting}
   <p class="notice warning">当前未配置 <code>MAIL_ENCRYPTION_KEY</code>，新保存的服务商密码将以明文前缀写入 MySQL。生产环境请务必配置密钥并重新保存密码。</p>
@@ -232,47 +251,40 @@
 {#if feedback}<p class="notice success" role="status">{feedback}</p>{/if}
 
 <section class="panel">
-  <div class="panel-heading">
-    <div>
-      <h2>动态多发信服务商（SMTP 优先级顺延）</h2>
-      <p class="muted">发信时按列表顺序依次尝试已启用的服务商，任一服务商失败（超时、限频、认证失败、拒收）将自动顺延至下一个继续投递。</p>
-    </div>
-    <button class="button primary" onclick={openCreate}>+ 添加发信服务商</button>
-  </div>
-
   {#if loading && !providers.length}
     <p class="empty">正在读取发信服务商配置…</p>
   {:else if !providers.length}
-    <p class="empty">尚未在后台配置发信服务商。点击右上角「添加发信服务商」新增 QQ 邮箱、企业邮、阿里云 DirectMail SMTP、Resend SMTP 或 Amazon SES。</p>
+    <p class="empty"><Server size={27} /><span>尚未在控制台添加 SMTP 发信服务商</span></p>
   {/if}
 
   {#each providers as p, idx (p.id)}
-    <div class="row">
+    <div class="row provider">
       <div class="row-content">
         <div class="row-title">
-          <span class="status info">优先级 #{idx + 1}</span>
+          <span class="priority" title="发信优先级">#{idx + 1}</span>
           <strong>{p.name}</strong>
-          <code>{p.host}:{p.port} ({p.security})</code>
-          <span class={'status ' + (p.enabled ? 'ok' : 'err')}>{p.enabled ? '已启用' : '已停用'}</span>
-          <span class={'status ' + (p.passwordEncrypted ? 'ok' : 'warn')}>{p.passwordEncrypted ? 'AES-GCM 加密' : '明文存储'}</span>
+          <span class={'status ' + (p.enabled ? 'ok' : '')}>{p.enabled ? '已启用' : '已停用'}</span>
+          {#if !p.passwordEncrypted}<span class="status warn">密码明文存储</span>{/if}
           {#if p.rateLimitPerMin > 0}<span class="status">限速 {p.rateLimitPerMin} 封/分</span>{/if}
         </div>
         <div class="metadata">
-          <span>发件地址：<code>{p.sender}</code>{#if p.fromName}（{p.fromName}）{/if}</span>
-          {#if p.username !== p.sender}<span>登录名：<code>{p.username}</code></span>{/if}
-          {#if p.replyTo}<span>Reply-To：<code>{p.replyTo}</code></span>{/if}
+          <code>{p.host}:{p.port} ({p.security})</code>
+          <span>{p.sender}{#if p.fromName}（{p.fromName}）{/if}</span>
+          {#if p.username !== p.sender}<span>登录名：{p.username}</span>{/if}
+          {#if p.replyTo}<span>回复地址：{p.replyTo}</span>{/if}
           {#if p.ccAddresses?.length}<span>默认抄送：{p.ccAddresses.join('、')}</span>{/if}
         </div>
         <div class="metadata">
+          {#if p.passwordEncrypted}<span>密码已用 AES-GCM 加密</span>{/if}
           <span>最近成功：{date(p.lastSuccessAt)}</span>
           {#if p.lastFailureAt}<span>最近失败：{date(p.lastFailureAt)}</span>{/if}
-          {#if p.lastError}<span style="color:#8e2537">最近报错：{p.lastError}</span>{/if}
+          {#if p.lastError}<span style:color="var(--danger)">最近报错：{p.lastError}</span>{/if}
         </div>
       </div>
       <div class="actions">
-        <button class="button compact" disabled={busy || idx === 0} onclick={() => move(idx, -1)}>上移</button>
-        <button class="button compact" disabled={busy || idx === providers.length - 1} onclick={() => move(idx, 1)}>下移</button>
-        <button class="button compact" disabled={busy} onclick={() => openTest(p)}>测连通</button>
+        <button class="button compact" title="上移" aria-label={`上移 ${p.name}`} disabled={busy || idx === 0} onclick={() => move(idx, -1)}><ArrowUp size={15} /></button>
+        <button class="button compact" title="下移" aria-label={`下移 ${p.name}`} disabled={busy || idx === providers.length - 1} onclick={() => move(idx, 1)}><ArrowDown size={15} /></button>
+        <button class="button compact" disabled={busy} onclick={() => openTest(p)}>测试</button>
         <button class="button compact" disabled={busy} onclick={() => toggleEnabled(p)}>{p.enabled ? '停用' : '启用'}</button>
         <button class="button compact" disabled={busy} onclick={() => openEdit(p)}>编辑</button>
         <button class="button compact destructive" disabled={busy} onclick={() => removeProvider(p)}>删除</button>
@@ -281,24 +293,25 @@
   {/each}
 
   {#if envFallback}
-    <div class="row" style="background:#f8fafc">
+    <div class="row fallback">
       <div class="row-content">
         <div class="row-title">
-          <span class="status">最后兜底</span>
-          <strong>服务器 .env 兜底配置</strong>
+          <strong>备用服务商</strong>
+          <span class="status">.env · 只读</span>
           <code>{envFallback.host}:{envFallback.port} ({envFallback.security})</code>
         </div>
         <div class="metadata">
-          <span>发件地址：<code>{envFallback.sender}</code> · 排在全部后台发信服务商之后作为只读兜底。</span>
+          <span>{envFallback.sender} · 在所有已启用的服务商之后尝试</span>
         </div>
       </div>
     </div>
   {/if}
 </section>
 
-<dialog bind:this={dialog}>
+<dialog bind:this={dialog} aria-labelledby="provider-title">
   <form onsubmit={saveProvider}>
-    <h2>{editingId ? '编辑发信服务商' : '添加发信服务商'}</h2>
+    <h2 id="provider-title">{editingId ? '编辑发信服务商' : '添加发信服务商'}</h2>
+    {#if dialogError}<p class="notice danger" role="alert">{dialogError}</p>{/if}
     <div class="form-stack">
       <label>服务商名称 <input bind:value={form.name} required maxlength="100" placeholder="例如：腾讯企业邮主账号 / 阿里邮件推送" /></label>
       <div class="form-row-2">
@@ -338,12 +351,13 @@
   </form>
 </dialog>
 
-<dialog bind:this={testDialog}>
+<dialog bind:this={testDialog} aria-labelledby="test-provider-title">
   {#if testingProvider}
     <form onsubmit={runTest}>
-      <h2>测试发信服务商 · {testingProvider.name}</h2>
-      <p class="muted" style="margin-top:4px">仅使用此服务商发一封测试邮件（不触发顺延），验证认证与投递是否正常。</p>
-      <div class="form-stack" style="margin-top:14px">
+      <h2 id="test-provider-title">测试发信 · {testingProvider.name}</h2>
+      {#if dialogError}<p class="notice danger" role="alert">{dialogError}</p>{/if}
+      <div class="form-stack">
+        <p class="muted">仅通过该服务商发送一封测试邮件，失败后不会切换服务商。</p>
         <label>测试收件邮箱 <input type="email" bind:value={testTarget} required placeholder="you@example.com" /></label>
       </div>
       <div class="dialog-actions">
@@ -353,3 +367,10 @@
     </form>
   {/if}
 </dialog>
+
+<style>
+  .provider .row-content { flex-basis: 310px; }
+  .priority { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .fallback { background: var(--subtle); }
+  .empty + .fallback { border-top: 1px solid var(--line); }
+</style>
