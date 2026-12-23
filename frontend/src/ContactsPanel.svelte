@@ -3,6 +3,7 @@
   import { BookUser, Plus, Search, Upload } from '@lucide/svelte'
   import { api, date } from './api.js'
   import ExcelImportBox from './ExcelImportBox.svelte'
+  import QuantumLoader from './QuantumLoader.svelte'
 
   let { onExpired } = $props()
 
@@ -15,6 +16,7 @@
   let editName = $state('')
   let editEmail = $state('')
   let busy = $state(false)
+  let removingId = $state(null)
   let error = $state('')
   let feedback = $state('')
   let showImport = $state(false)
@@ -78,6 +80,7 @@
 
   async function remove(c) {
     if (!confirm(`确定从通讯录删除「${c.name || c.email}」吗？`)) return
+    removingId = c.id
     error = ''
     try {
       await api(`/api/v1/contacts/${c.id}`, { method: 'DELETE' })
@@ -85,6 +88,8 @@
       feedback = `已删除联系人 ${c.name || c.email}`
     } catch (err) {
       handleErr(err)
+    } finally {
+      removingId = null
     }
   }
 
@@ -134,7 +139,7 @@
     <span class="muted">{search.trim() ? `${filtered.length} / ${contacts.length} 位` : `共 ${contacts.length} 位联系人`}</span>
   </div>
   {#if loading}
-    <p class="empty">正在加载通讯录…</p>
+    <p class="empty"><QuantumLoader label="正在加载通讯录" /></p>
   {:else if !contacts.length}
     <p class="empty"><BookUser size={27} /><span>还没有联系人，可手动添加或从表格导入。</span></p>
   {:else if !filtered.length}
@@ -151,7 +156,9 @@
       </div>
       <div class="actions">
         <button class="button compact" disabled={busy} onclick={() => startEdit(c)}>编辑</button>
-        <button class="button compact destructive" disabled={busy} onclick={() => remove(c)}>删除</button>
+        <button class="button compact destructive" disabled={busy || removingId !== null} onclick={() => remove(c)}>
+          <QuantumLoader busy={removingId === c.id} label="正在删除联系人">删除</QuantumLoader>
+        </button>
       </div>
     </div>
   {/each}
@@ -167,7 +174,9 @@
     </div>
     <div class="dialog-actions">
       <button type="button" class="button" onclick={() => contactDialog.close()}>取消</button>
-      <button type="submit" class="button primary" disabled={busy || !editEmail.trim()}>{busy ? '保存中…' : '保存'}</button>
+      <button type="submit" class="button primary" disabled={busy || !editEmail.trim()}>
+        <QuantumLoader {busy} label="正在保存联系人">保存</QuantumLoader>
+      </button>
     </div>
   </form>
 </dialog>

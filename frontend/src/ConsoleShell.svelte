@@ -3,9 +3,11 @@
     ArrowUpRight, BookUser, Boxes, ChevronRight, History, KeyRound, LayoutTemplate,
     LogOut, MailOpen, Menu, PanelLeft, Paperclip, Server, SquarePen, X,
   } from '@lucide/svelte'
+  import PageTransition from './PageTransition.svelte'
 
   let { session, children, canLeave, logout } = $props()
   let drawer
+  let pageTransition
   let collapsed = $state(false)
   let selected = $state('compose')
   let caps = $derived(session.capabilities)
@@ -29,10 +31,19 @@
   let active = $derived(pages.find(page => page.id === selected) ?? pages[0])
 
   function navigate(id) {
-    if (id !== active.id && !canLeave()) return
-    selected = id
+    if (id !== active.id) {
+      if (!canLeave()) return
+      pageTransition.start()
+      selected = id
+    }
     drawer.close()
     window.scrollTo(0, 0)
+  }
+
+  function signOut() {
+    if (!canLeave()) return
+    drawer.close()
+    void logout()
   }
 </script>
 
@@ -85,7 +96,7 @@
         <strong>{user.displayName || user.username}</strong>
         <span>{user.admin ? '系统管理员' : caps.admin ? '邮件管理员' : '@' + user.username}</span>
       </div>
-      <button class="icon-button" title="退出登录" aria-label="退出登录" onclick={logout}><LogOut size={17} /></button>
+      <button class="icon-button" title="退出登录" aria-label="退出登录" onclick={signOut}><LogOut size={17} /></button>
     </div>
   </div>
 {/snippet}
@@ -113,13 +124,15 @@
         {/if}
       </div>
     </header>
-    <main>
-      {#if active}
-        {@render children(active.id)}
-      {:else}
-        <p class="notice warning">当前账号暂无可用权限，请联系管理员。</p>
-      {/if}
-    </main>
+    <PageTransition bind:this={pageTransition} label={`正在加载${active?.label || '控制台'}`}>
+      <main>
+        {#if active}
+          {@render children(active.id)}
+        {:else}
+          <p class="notice warning">当前账号暂无可用权限，请联系管理员。</p>
+        {/if}
+      </main>
+    </PageTransition>
   </div>
 </div>
 
@@ -173,8 +186,8 @@
   .collapsed :is(.brand span, h2, nav span, .links span, .identity, .avatar, .landscape), .collapsed .links :global(svg:last-child) { display: none; }
   .collapsed :is(.brand, nav button, .links a, .account) { justify-content: center; padding-inline: 0; }
   .collapsed .group + .group { border-top: 1px solid var(--line); padding-top: 14px; margin-top: -15px; }
-  .workspace { flex: 1; min-width: 0; }
-  .topbar { min-height: 60px; padding: 0 clamp(18px, 2.7vw, 44px); gap: 12px; font-size: .88rem; border-bottom: 1px solid var(--line); }
+  .workspace { --topbar-height: 60px; flex: 1; min-width: 0; }
+  .topbar { min-height: var(--topbar-height); padding: 0 clamp(18px, 2.7vw, 44px); gap: 12px; font-size: .88rem; border-bottom: 1px solid var(--line); }
   .breadcrumb { color: var(--muted); gap: 12px; padding-left: 18px; border-left: 1px solid var(--line); }
   .services { margin-left: auto; font-size: .83rem; color: var(--muted); gap: 18px; }
   .services span { gap: 7px; }
@@ -210,7 +223,8 @@
     aside, .desktop-toggle, .breadcrumb, .current { display: none; }
     .mobile-toggle { display: inline-flex; }
     .mobile-brand { display: block; font-size: 1.32rem; }
-    .topbar { padding-inline: 12px 18px; min-height: 54px; gap: 8px; }
+    .workspace { --topbar-height: 54px; }
+    .topbar { padding-inline: 12px 18px; gap: 8px; }
     main { padding: 24px clamp(14px, 4vw, 28px) 40px; }
   }
   @media (max-width: 580px) {

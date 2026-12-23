@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { CodeXml, Eye, RefreshCw, Send } from '@lucide/svelte'
   import { api, date } from './api.js'
+  import QuantumLoader from './QuantumLoader.svelte'
 
   let { session, onExpired } = $props()
 
@@ -15,7 +16,8 @@
   let testEmail = $state('')
 
   let loading = $state(true)
-  let busy = $state(false)
+  let pendingAction = $state('')
+  let busy = $derived(Boolean(pendingAction))
   let previewing = $state(false)
   let error = $state('')
   let feedback = $state('')
@@ -79,7 +81,7 @@
   async function saveTemplate(event) {
     event.preventDefault()
     if (busy || !current) return
-    busy = true
+    pendingAction = 'save'
     error = ''
     feedback = ''
     try {
@@ -100,13 +102,13 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
   async function resetTemplate() {
     if (busy || !current || !confirm(`确定将「${current.name}」恢复为系统内置默认模板吗？`)) return
-    busy = true
+    pendingAction = 'reset'
     error = ''
     feedback = ''
     try {
@@ -120,13 +122,13 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
   async function sendTestMail() {
     if (busy || !current) return
-    busy = true
+    pendingAction = 'test'
     error = ''
     feedback = ''
     try {
@@ -143,7 +145,7 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
@@ -160,10 +162,10 @@
   {#if current}
     <div class="actions">
       <button type="button" class="button" disabled={previewing || busy} onclick={() => runPreview()}>
-        <RefreshCw size={16} />{previewing ? '预览中…' : '刷新预览'}
+        <QuantumLoader busy={previewing && !busy} label="预览中"><RefreshCw size={16} />刷新预览</QuantumLoader>
       </button>
       <button type="submit" form="template-form" class="button primary" disabled={busy}>
-        {busy ? '处理中…' : '保存模板'}
+        <QuantumLoader busy={pendingAction === 'save'} label="保存中">保存模板</QuantumLoader>
       </button>
     </div>
   {/if}
@@ -174,7 +176,7 @@
 
 <section class="panel">
   {#if loading && !current}
-    <p class="empty">正在加载模板…</p>
+    <p class="empty"><QuantumLoader label="正在加载模板" /></p>
   {:else if current}
     <div class="panel-heading">
       <select class="toolbar-input" aria-label="选择邮件模板" value={activeCode} disabled={busy}
@@ -186,8 +188,10 @@
       <div class="actions">
         <code>{current.code}</code>
         <span class={'status ' + (current.customized ? 'info' : '')}>{current.customized ? `自定义 v${current.version}` : '内置模板'}</span>
-        {#if current.customized}
-          <button type="button" class="button compact destructive" disabled={busy} onclick={resetTemplate}>恢复默认</button>
+        {#if current.customized || pendingAction === 'reset'}
+          <button type="button" class="button compact destructive" disabled={busy} onclick={resetTemplate}>
+            <QuantumLoader busy={pendingAction === 'reset'} label="正在恢复默认模板">恢复默认</QuantumLoader>
+          </button>
         {/if}
       </div>
     </div>
@@ -238,7 +242,7 @@
           <div class="toolbar">
             <input class="toolbar-input" aria-label="测试收件邮箱" placeholder="测试收件邮箱（默认发给自己）" bind:value={testEmail} />
             <button type="button" class="button" disabled={busy || !session.configured} onclick={sendTestMail}>
-              <Send size={15} />发送测试邮件
+              <QuantumLoader busy={pendingAction === 'test'} label="发送中"><Send size={15} />发送测试邮件</QuantumLoader>
             </button>
           </div>
         </div>

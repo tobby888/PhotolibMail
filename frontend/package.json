@@ -11,6 +11,7 @@
   "devDependencies": {
     "@lucide/svelte": "^1.95.0",
     "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "ldrs": "^1.1.9",
     "svelte": "^5.57.3",
     "vite": "^8.3.6"
   }

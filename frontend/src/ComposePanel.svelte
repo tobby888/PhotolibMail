@@ -7,9 +7,11 @@
   import { api, date, toBeijingInput, fromBeijingInput, messageStatusClass, isAwaitingSchedule } from './api.js'
   import RichTextEditor from './RichTextEditor.svelte'
   import ExcelImportBox from './ExcelImportBox.svelte'
+  import QuantumLoader from './QuantumLoader.svelte'
 
   let { session, onExpired } = $props()
 
+  let initialLoading = $state(true)
   let directory = $state([])
   let directoryError = $state('')
   let search = $state('')
@@ -22,6 +24,8 @@
   let showExcel = $state(false)
   let contacts = $state([])
   let contactsLoaded = $state(false)
+  let reloadingContacts = $state(false)
+  let savingContact = $state('')
   let recipientFilter = $state('')
   let editingRecipient = $state(null) // lower-cased email being edited
   let editRcptName = $state('')
@@ -35,7 +39,9 @@
   let attachmentSetting = $state(null)
   let attachedFiles = $state([]) // [{ attachment, downloadUrl, ttlLabel, expiresAt }]
   let historyAttachments = $state([])
-  let uploadingFile = $state(false)
+  let fileAction = $state('')
+  let uploadingFile = $derived(Boolean(fileAction))
+  let deletingAttachmentId = $state(null)
   let draggingOver = $state(false)
   let attachInputEl = $state(null)
 
@@ -43,11 +49,14 @@
   let currentDraftId = $state(null)
   let currentDraftSavedAt = $state(null)
   let savedSnapshot = $state(emptySnapshot())
-  let savingDraft = $state(false)
+  let draftAction = $state('')
+  let savingDraft = $derived(Boolean(draftAction))
   let loadingDraftId = $state(null)
+  let deletingDraftId = $state(null)
 
   let showAttachments = $state(false)
   let historyTab = $state('drafts')
+  let refreshingTab = $state('')
   let previewDialog
   let previewHtml = $state('')
   let previewSubject = $state('')
@@ -85,8 +94,10 @@
 
   let batches = $state([])
   let activeBatchDetail = $state(null)
+  let loadingBatchId = $state(null)
   let detailDialog
-  let busy = $state(false)
+  let pendingAction = $state('')
+  let busy = $derived(Boolean(pendingAction))
   let error = $state('')
   let feedback = $state('')
   let pollTimer = null
@@ -189,6 +200,8 @@
     } catch (err) {
       if (err.status === 401) onExpired()
       else error = err.message
+    } finally {
+      initialLoading = false
     }
   }
 
@@ -387,12 +400,15 @@
   }
 
   async function reloadContacts() {
+    reloadingContacts = true
     try {
       contacts = await api('/api/v1/contacts')
       contactsLoaded = true
     } catch (err) {
       if (err.status === 401) onExpired()
       else error = err.message
+    } finally {
+      reloadingContacts = false
     }
   }
 
@@ -422,6 +438,7 @@
   async function saveSelectedToContacts() {
     const list = selected.filter(r => !contactEmails.has(r.email.toLowerCase()))
     if (!list.length) return
+    savingContact = 'all'
     error = ''
     try {
       const res = await saveContacts(list)
@@ -429,10 +446,13 @@
     } catch (err) {
       if (err.status === 401) onExpired()
       else error = err.message
+    } finally {
+      savingContact = ''
     }
   }
 
   async function saveOneToContacts(rcpt) {
+    savingContact = rcpt.email
     error = ''
     try {
       await saveContacts([rcpt])
@@ -440,6 +460,8 @@
     } catch (err) {
       if (err.status === 401) onExpired()
       else error = err.message
+    } finally {
+      savingContact = ''
     }
   }
 
@@ -493,7 +515,7 @@
       error = `文件「${file.name}」超过管理员设置的单文件上限（最大 ${attachmentSetting.maxFileMb} MB）`
       return null
     }
-    uploadingFile = true
+    fileAction = 'upload'
     error = ''
     try {
       const formData = new FormData()
@@ -509,7 +531,7 @@
       else error = err.message
       return null
     } finally {
-      uploadingFile = false
+      fileAction = ''
     }
   }
 
@@ -600,7 +622,7 @@
       feedback = `文件「${att.fileName}」已在当前邮件附件列表中`
       return
     }
-    uploadingFile = true
+    fileAction = `attach:${att.id}`
     error = ''
     try {
       const res = await api(`/api/v1/attachments/${att.id}/sign`, { method: 'POST' })
@@ -611,12 +633,12 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      uploadingFile = false
+      fileAction = ''
     }
   }
 
   async function copyFromHistory(att) {
-    uploadingFile = true
+    fileAction = `copy:${att.id}`
     error = ''
     try {
       const res = await api(`/api/v1/attachments/${att.id}/sign`, { method: 'POST' })
@@ -626,12 +648,13 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      uploadingFile = false
+      fileAction = ''
     }
   }
 
   async function deleteHistoryAttachment(att) {
     if (!confirm(`确定删除文件「${att.fileName}」吗？将同步从阿里云 OSS 删除该对象。`)) return
+    deletingAttachmentId = att.id
     error = ''
     try {
       await api(`/api/v1/attachments/${att.id}`, { method: 'DELETE' })
@@ -641,6 +664,8 @@
     } catch (err) {
       if (err.status === 401) onExpired()
       else error = err.message
+    } finally {
+      deletingAttachmentId = null
     }
   }
 
@@ -686,8 +711,17 @@
     }
   }
 
+  async function refreshHistory() {
+    refreshingTab = historyTab
+    try {
+      await (historyTab === 'drafts' ? refreshDrafts() : refreshBatches())
+    } finally {
+      refreshingTab = ''
+    }
+  }
+
   async function saveDraft({ asNew = false } = {}) {
-    if (savingDraft) return
+    if (savingDraft || initialLoading) return
     if (!draftsEnabled) {
       error = '草稿保存在阿里云 OSS 中，服务端尚未配置 OSS，暂无法保存草稿'
       return
@@ -697,7 +731,7 @@
       error = '草稿内容为空：请至少填写主题、正文、收件人或附件中的一项'
       return
     }
-    savingDraft = true
+    draftAction = asNew && currentDraftId ? 'copy' : 'save'
     error = ''
     const payload = draftPayload()
     const snapshot = JSON.stringify(payload)
@@ -718,11 +752,11 @@
       else if (err.status === 404 && currentDraftId && !asNew) {
         // The draft was deleted elsewhere: fall back to creating a new one.
         currentDraftId = null
-        savingDraft = false
-        return saveDraft({ asNew: true })
+        draftAction = ''
+        return await saveDraft({ asNew: true })
       } else error = `保存草稿失败：${err.message}`
     } finally {
-      savingDraft = false
+      draftAction = ''
     }
   }
 
@@ -811,6 +845,7 @@
 
   async function deleteDraft(d, { skipConfirm = false } = {}) {
     if (!skipConfirm && !confirm(`确定删除草稿「${d.subject || '无主题'}」吗？OSS 中的草稿文件会一并删除。`)) return
+    deletingDraftId = d.id
     error = ''
     try {
       await api(`/api/v1/drafts/${d.id}`, { method: 'DELETE' })
@@ -824,6 +859,8 @@
     } catch (err) {
       if (err.status === 401) onExpired()
       else error = `删除草稿失败：${err.message}`
+    } finally {
+      deletingDraftId = null
     }
   }
 
@@ -856,7 +893,7 @@
       ? `确定将这封邮件定时于 ${date(scheduled)}（北京时间）发送给 ${selected.length} 位收件人吗？${attTip}\n到时由服务器自动投递，提交后关闭页面也不影响；发送前可在「批次记录」中取消。`
       : `确定向 ${selected.length} 位收件人独立发送这封邮件吗？${attTip}（每人收到独立邮件，不会互相泄露邮箱）`
     if (!confirm(question)) return
-    busy = true
+    pendingAction = 'send'
     error = ''
     feedback = ''
     try {
@@ -892,11 +929,12 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
   async function openBatchDetail(batch) {
+    loadingBatchId = batch.id
     error = ''
     try {
       activeBatchDetail = await api(`/api/v1/compose/batches/${batch.id}`)
@@ -904,11 +942,13 @@
     } catch (err) {
       if (err.status === 401) onExpired()
       else error = err.message
+    } finally {
+      loadingBatchId = null
     }
   }
 
   async function retryBatch(batchId) {
-    busy = true
+    pendingAction = detailDialog.open ? `retry:detail:${batchId}` : `retry:${batchId}`
     error = ''
     try {
       const res = await api(`/api/v1/compose/batches/${batchId}/retry`, { method: 'POST' })
@@ -918,7 +958,7 @@
       if (err.status === 401) onExpired()
       else error = err.message
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
@@ -927,7 +967,7 @@
       ? `确定取消定时发信批次 #${b.id}「${b.subject}」吗？原定 ${date(b.scheduledAt)} 发送的邮件将不再发出。`
       : `确定停止发信批次 #${b.id} 中尚未发出的邮件吗？正在投递和已送达的邮件不受影响。`
     if (!confirm(question)) return
-    busy = true
+    pendingAction = detailDialog.open ? `cancel:detail:${b.id}` : `cancel:${b.id}`
     error = ''
     try {
       const res = await api(`/api/v1/compose/batches/${b.id}/cancel`, { method: 'POST' })
@@ -938,7 +978,7 @@
       else error = err.message
       await refreshBatches()
     } finally {
-      busy = false
+      pendingAction = ''
     }
   }
 
@@ -976,20 +1016,20 @@
     {/if}
     {#if currentDraftId}
       <button type="button" class="button" disabled={savingDraft || !draftsEnabled || !hasDraftableContent} onclick={() => saveDraft({ asNew: true })}>
-        <Files size={16} />另存为新草稿
+        <QuantumLoader busy={draftAction === 'copy'} label="正在另存草稿"><Files size={16} />另存为新草稿</QuantumLoader>
       </button>
     {/if}
     <button
       type="button"
       class="button"
       disabled={savingDraft || !draftsEnabled || (!hasDraftableContent && !quickInput.trim())}
-      title={draftsEnabled ? '保存草稿（Ctrl+S）' : '服务端未配置 OSS，无法保存草稿'}
+      title={initialLoading ? '正在读取草稿设置' : draftsEnabled ? '保存草稿（Ctrl+S）' : '服务端未配置 OSS，无法保存草稿'}
       onclick={() => saveDraft()}
     >
-      <Save size={16} />{savingDraft ? '保存中…' : '保存草稿'}
+      <QuantumLoader busy={draftAction === 'save'} label="正在保存草稿"><Save size={16} />保存草稿</QuantumLoader>
     </button>
     <button type="button" class="button" disabled={previewLoading} onclick={runPreview}>
-      <Eye size={16} />{previewLoading ? '生成中…' : '预览邮件'}
+      <QuantumLoader busy={previewLoading} label="正在生成预览"><Eye size={16} />预览邮件</QuantumLoader>
     </button>
   </div>
 </header>
@@ -1063,8 +1103,10 @@
     <div class="recipient-manager">
       <div class="toolbar">
         <strong>已选 {selected.length} 位收件人</strong>
-        {#if unsavedSelectedCount}
-          <button type="button" class="button compact" onclick={saveSelectedToContacts}>保存 {unsavedSelectedCount} 位到通讯录</button>
+        {#if !initialLoading && unsavedSelectedCount}
+          <button type="button" class="button compact" disabled={Boolean(savingContact)} onclick={saveSelectedToContacts}>
+            <QuantumLoader busy={savingContact === 'all'} label="正在保存联系人">保存 {unsavedSelectedCount} 位到通讯录</QuantumLoader>
+          </button>
         {/if}
         <button type="button" class="button compact" onclick={() => { if (confirm(`确定清空全部 ${selected.length} 位收件人吗？`)) { selected = []; recipientFilter = '' } }}>清空已选</button>
       </div>
@@ -1095,8 +1137,10 @@
                 {#if rcpt.source}<span class="status">{sourceLabels[rcpt.source] || rcpt.source}</span>{/if}
               </div>
               <div class="actions">
-                {#if !contactEmails.has(rcpt.email.toLowerCase())}
-                  <button type="button" class="button compact" title="保存到我的通讯录" onclick={() => saveOneToContacts(rcpt)}>存入通讯录</button>
+                {#if !initialLoading && !contactEmails.has(rcpt.email.toLowerCase())}
+                  <button type="button" class="button compact" title="保存到我的通讯录" disabled={Boolean(savingContact)} onclick={() => saveOneToContacts(rcpt)}>
+                    <QuantumLoader busy={savingContact === rcpt.email} label="正在保存联系人">存入通讯录</QuantumLoader>
+                  </button>
                 {/if}
                 <button type="button" class="button compact" onclick={() => startEditRecipient(rcpt)}>编辑</button>
                 <button type="button" class="button compact" aria-label={`移除 ${rcpt.email}`} onclick={() => removeRecipient(rcpt.email)}>移除</button>
@@ -1134,11 +1178,17 @@
       {#if directoryError}
         <p class="form-hint">PhotolibIdp 成员目录暂不可用（{directoryError}），仍可使用通讯录、Excel 导入或直接输入邮箱。</p>
       {/if}
-      {#if !contactsLoaded}
-        <p class="form-hint">通讯录加载失败，<button type="button" class="link-button" onclick={reloadContacts}>点击重试</button></p>
+      {#if !initialLoading && !contactsLoaded}
+        <p class="form-hint">
+          通讯录加载失败，<button type="button" class="link-button" disabled={reloadingContacts} onclick={reloadContacts}>
+            <QuantumLoader busy={reloadingContacts} label="正在重试">点击重试</QuantumLoader>
+          </button>
+        </p>
       {/if}
       <div class="directory-box">
-        {#if !browseList.length}
+        {#if initialLoading}
+          <p class="empty"><QuantumLoader label="正在加载联系人" /></p>
+        {:else if !browseList.length}
           <span class="form-hint">
             {browseFilter === 'contacts' && !contactCount ? '通讯录为空：可在「通讯录」添加，或在已选收件人中点「存入通讯录」。' : '没有匹配的成员或联系人'}
           </span>
@@ -1188,7 +1238,9 @@
   {#if showAttachments || attachedFiles.length}
     <div class="attachments">
       {#if showAttachments}
-        {#if attachmentSetting?.ossEnabled}
+        {#if initialLoading}
+          <p class="empty"><QuantumLoader label="正在读取附件设置" /></p>
+        {:else if attachmentSetting?.ossEnabled}
           <div
             class="oss-dropzone"
             class:drag-over={draggingOver}
@@ -1199,7 +1251,7 @@
             ondrop={handleDropFiles}
           >
             <button type="button" class="button compact" disabled={uploadingFile} onclick={() => attachInputEl?.click()}>
-              <Upload size={15} />{uploadingFile ? '上传中…' : '上传附件'}
+              <QuantumLoader busy={fileAction === 'upload'} label="正在上传附件"><Upload size={15} />上传附件</QuantumLoader>
             </button>
             <span>或拖放文件到这里</span>
             <p class="form-hint">单个文件最大 {attachmentSetting.maxFileMb} MB，下载链接有效期为 {attachmentSetting.ttlLabel}。</p>
@@ -1255,11 +1307,17 @@
                       disabled={uploadingFile || attachedIdSet.has(att.id)}
                       onclick={() => attachFromHistory(att)}
                     >
-                      {attachedIdSet.has(att.id) ? '已附带' : '附带到本邮件'}
+                      <QuantumLoader busy={fileAction === `attach:${att.id}`} label="正在添加附件">
+                        {attachedIdSet.has(att.id) ? '已附带' : '附带到本邮件'}
+                      </QuantumLoader>
                     </button>
-                    <button type="button" class="button compact" disabled={uploadingFile} onclick={() => copyFromHistory(att)}>签发并复制</button>
+                    <button type="button" class="button compact" disabled={uploadingFile} onclick={() => copyFromHistory(att)}>
+                      <QuantumLoader busy={fileAction === `copy:${att.id}`} label="正在签发并复制">签发并复制</QuantumLoader>
+                    </button>
                   {/if}
-                  <button type="button" class="button compact destructive" onclick={() => deleteHistoryAttachment(att)}>删除</button>
+                  <button type="button" class="button compact destructive" disabled={deletingAttachmentId !== null} onclick={() => deleteHistoryAttachment(att)}>
+                    <QuantumLoader busy={deletingAttachmentId === att.id} label="正在删除附件">删除</QuantumLoader>
+                  </button>
                 </div>
               </div>
             {/each}
@@ -1303,7 +1361,9 @@
   <footer class="compose-actions">
     <div class="actions">
       <button type="button" class="button compact ghost" aria-expanded={showAttachments} onclick={() => showAttachments = !showAttachments}>
-        <Paperclip size={16} />附件{attachedFiles.length ? ' (' + attachedFiles.length + ')' : ''}
+        <QuantumLoader busy={!showAttachments && uploadingFile} label="正在处理附件">
+          <Paperclip size={16} />附件{attachedFiles.length ? ' (' + attachedFiles.length + ')' : ''}
+        </QuantumLoader>
       </button>
       <button type="button" class="button compact ghost" aria-pressed={scheduleEnabled}
         onclick={() => { scheduleEnabled = !scheduleEnabled; toggleSchedule() }}>
@@ -1312,8 +1372,10 @@
     </div>
     <label class="checkbox-inline"><input type="checkbox" bind:checked={wrapLayout} />套用公共版式</label>
     <button type="submit" class="button primary send" disabled={busy || uploadingFile || !session.configured}>
-      <Send size={16} />
-      {busy ? '提交中…' : scheduleEnabled ? '确认定时发送' : '发送邮件'}{selected.length ? ' (' + selected.length + ')' : ''}
+      <QuantumLoader busy={pendingAction === 'send'} label="正在提交邮件">
+        <Send size={16} />
+        {scheduleEnabled ? '确认定时发送' : '发送邮件'}{selected.length ? ' (' + selected.length + ')' : ''}
+      </QuantumLoader>
     </button>
   </footer>
 </form>
@@ -1336,16 +1398,18 @@
 <section class="history" aria-label="草稿与发信批次">
   <div class="history-bar">
     <button aria-pressed={historyTab === 'drafts'} onclick={() => historyTab = 'drafts'}>
-      <FilePenLine size={16} />草稿箱 <span>{drafts.length}</span>
+      <FilePenLine size={16} />草稿箱 {#if !initialLoading}<span>{drafts.length}</span>{/if}
     </button>
     <button aria-pressed={historyTab === 'batches'} onclick={() => historyTab = 'batches'}>
       <History size={16} />批次记录
     </button>
-    <button class="icon-button" aria-label="刷新列表" title="刷新列表" onclick={historyTab === 'drafts' ? refreshDrafts : refreshBatches}>
-      <RefreshCw size={16} />
+    <button class="icon-button" aria-label="刷新列表" title="刷新列表" disabled={initialLoading || Boolean(refreshingTab)} onclick={refreshHistory}>
+      <QuantumLoader busy={refreshingTab === historyTab} label="正在刷新列表"><RefreshCw size={16} /></QuantumLoader>
     </button>
   </div>
-  {#if historyTab === 'drafts'}
+  {#if initialLoading}
+    <p class="empty"><QuantumLoader label={historyTab === 'drafts' ? '正在加载草稿' : '正在加载批次记录'} /></p>
+  {:else if historyTab === 'drafts'}
     {#if !drafts.length}
       <p class="empty">{draftsEnabled ? '暂无草稿，写邮件时按 Ctrl+S 即可保存。' : '服务端尚未配置阿里云 OSS，暂无法使用草稿功能。'}</p>
     {/if}
@@ -1365,15 +1429,17 @@
         </div>
         <div class="actions">
           {#if d.id === currentDraftId}
-            <button type="button" class="button compact" disabled={loadingDraftId !== null || !isDirty} onclick={() => openDraft(d)}>
-              {loadingDraftId === d.id ? '载入中…' : isDirty ? '放弃修改并重新载入' : '编辑中'}
+            <button type="button" class="button compact" disabled={loadingDraftId !== null || deletingDraftId === d.id || !isDirty} onclick={() => openDraft(d)}>
+              <QuantumLoader busy={loadingDraftId === d.id} label="正在重新载入草稿">{isDirty ? '放弃修改并重新载入' : '编辑中'}</QuantumLoader>
             </button>
           {:else}
-            <button type="button" class="button compact primary" disabled={loadingDraftId !== null} onclick={() => openDraft(d)}>
-              {loadingDraftId === d.id ? '打开中…' : '继续编辑'}
+            <button type="button" class="button compact primary" disabled={loadingDraftId !== null || deletingDraftId === d.id} onclick={() => openDraft(d)}>
+              <QuantumLoader busy={loadingDraftId === d.id} label="正在打开草稿">继续编辑</QuantumLoader>
             </button>
           {/if}
-          <button type="button" class="button compact destructive" onclick={() => deleteDraft(d)}>删除</button>
+          <button type="button" class="button compact destructive" disabled={deletingDraftId !== null || loadingDraftId === d.id} onclick={() => deleteDraft(d)}>
+            <QuantumLoader busy={deletingDraftId === d.id && loadingDraftId !== d.id} label="正在删除草稿">删除</QuantumLoader>
+          </button>
         </div>
       </div>
     {/each}
@@ -1397,12 +1463,18 @@
           </div>
         </div>
         <div class="actions">
-          <button class="button compact" onclick={() => openBatchDetail(b)}>查看明细</button>
+          <button class="button compact" disabled={loadingBatchId !== null} onclick={() => openBatchDetail(b)}>
+            <QuantumLoader busy={loadingBatchId === b.id} label="正在读取投递明细">查看明细</QuantumLoader>
+          </button>
           {#if b.status === 'SCHEDULED' || b.status === 'RUNNING'}
-            <button class="button compact destructive" disabled={busy} onclick={() => cancelBatch(b)}>{b.status === 'SCHEDULED' ? '取消定时发送' : '停止未发送'}</button>
+            <button class="button compact destructive" disabled={busy} onclick={() => cancelBatch(b)}>
+              <QuantumLoader busy={pendingAction === `cancel:${b.id}`} label="正在取消发送">{b.status === 'SCHEDULED' ? '取消定时发送' : '停止未发送'}</QuantumLoader>
+            </button>
           {/if}
           {#if b.failedCount > 0}
-            <button class="button compact primary" disabled={busy} onclick={() => retryBatch(b.id)}>重发失败项</button>
+            <button class="button compact primary" disabled={busy} onclick={() => retryBatch(b.id)}>
+              <QuantumLoader busy={pendingAction === `retry:${b.id}`} label="正在重发失败项">重发失败项</QuantumLoader>
+            </button>
           {/if}
         </div>
       </div>
@@ -1437,11 +1509,15 @@
     <div class="dialog-actions">
       {#if activeBatchDetail.batch.status === 'SCHEDULED' || activeBatchDetail.batch.status === 'RUNNING'}
         <button type="button" class="button destructive" disabled={busy} onclick={() => cancelBatch(activeBatchDetail.batch)}>
-          {activeBatchDetail.batch.status === 'SCHEDULED' ? '取消定时发送' : '停止未发送'}
+          <QuantumLoader busy={pendingAction === `cancel:detail:${activeBatchDetail.batch.id}`} label="正在取消发送">
+            {activeBatchDetail.batch.status === 'SCHEDULED' ? '取消定时发送' : '停止未发送'}
+          </QuantumLoader>
         </button>
       {/if}
       {#if activeBatchDetail.batch.failedCount > 0}
-        <button type="button" class="button primary" disabled={busy} onclick={() => retryBatch(activeBatchDetail.batch.id)}>重发全部失败</button>
+        <button type="button" class="button primary" disabled={busy} onclick={() => retryBatch(activeBatchDetail.batch.id)}>
+          <QuantumLoader busy={pendingAction === `retry:detail:${activeBatchDetail.batch.id}`} label="正在重发失败项">重发全部失败</QuantumLoader>
+        </button>
       {/if}
       <button type="button" class="button" onclick={() => detailDialog.close()}>关闭</button>
     </div>
